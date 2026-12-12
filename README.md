@@ -169,6 +169,26 @@ A trigger starts a review, not a save. The reviewer decides whether the informat
 
 For a new memory, the reviewer picks both a **scope** and a **kind**. Project scope keeps it with the current project; global scope makes it available across projects. A **guideline** is a standing rule you've given Pi, a **preference** is a default you favor, and a **note** captures other durable facts, decisions, or lessons.
 
+### Reviewed file sync (optional)
+
+Use `/psm-sync` in interactive Pi to take selected memories to another machine. Nothing runs in the background. Smart Mem never pulls, commits or pushes. **Use a separate, trusted private folder, not your Pi profile or a public project.** The files are plaintext, not signed or encrypted. Anyone with access can read old versions or propose new ones.
+
+1. Set up Smart Mem on both machines. Create a private Git checkout for sync and pull its latest changes before each review. Use a short local path on a filesystem that supports hard links. Don't run Git or another folder manager during a review.
+2. In your project, run `/psm-sync preview` and enter the sync folder's absolute, real path. Browse private memories or inspect pending changes. `/psm-sync status` shows counts and `/psm-sync conflicts` lists conflicts. None of these applies changes.
+3. Run `/psm-sync` (or `/psm-sync review`) to choose **one** change. Check the full text, kind, scope and direction, then choose an action and confirm the folder. Cancel to leave it alone. New memories and edits stay local until you approve them individually.
+4. Review the new `psm-*.json` files with Git, then add, commit and push them yourself. On the other machine, pull and repeat the review. Imports get local IDs and local embeddings. Run the command again for the next change.
+
+By default only the active project participates. Matching uses a hash of the same normalized network Git origin across SSH and HTTPS, not local paths, credentials or project IDs. For other projects, append `map` (e.g. `/psm-sync preview map`) and enter the same unique alias on both machines. Use that option each time. The first applied change binds one project to one channel in the local database. Use one complete shared history per channel. If the origin, marker or mapping is ambiguous, check the project or reload Pi before retrying. Append `global` instead to opt into **global memories only** for this invocation.
+
+Only text, kind and sync metadata cross machines. Sessions, transcript indexes, database files, skills, pins, logs, links, weights and vectors stay local. Common credential patterns, local paths, unsafe characters and text over 8 KiB are blocked. **Check the prose yourself** for secrets and machine details the filter can't recognize. Imported memories can later enter model context like any other memory.
+
+#### Conflicts and recovery
+
+- Keep every revision file. Each contains a channel, stable key, parent hashes and either a note or a deletion. Identity starts from the channel and exact original text. A unique matching local memory can be linked after review; remove ambiguity among duplicates locally first. Similar wording isn't a match.
+- Git can keep both offline edits. Review the competing versions with `/psm-sync conflicts`, then use `/psm-sync` to choose a resolution. Removal (including consolidation) proposes a permanent deletion for that identity. For edit/delete conflicts, skip to keep your local copy or explicitly approve deletion. Earlier text remains in the folder and Git history.
+- A missing file isn't a deletion. Restore incomplete or invalid history from a trusted copy. After interruption, check whether the approved revision was published, then preview again; you may need to confirm a matching pair. If `.psm-writing` remains, stop all writers, inspect it for a temporary copy and remove only that temporary directory before retrying. Never commit it.
+- The folder must stay under your control. Hashes detect corruption, not authorship. Don't use a network mount or modify files during sync. Keep backups. The reader limits each channel to 10,000 revisions, 32 MiB and 32 parents per revision; there is no history pruning.
+
 ### Memory maintenance
 
 Linking connects distinct memories, consolidation combines overlapping ones, and conflict cleanup deals with memories that disagree.

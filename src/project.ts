@@ -4,7 +4,7 @@ import { link, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { RecordId } from "surrealdb";
+import { RecordId, type Surreal } from "surrealdb";
 import { withDatabase } from "./database.ts";
 
 const exec = promisify(execFile);
@@ -76,6 +76,33 @@ async function createMarker(path: string, id: string): Promise<void> {
     // Publish a complete marker, without replacing one another profile may have created.
     await link(temp, path);
   } finally { await rm(temp, { force: true }); }
+}
+
+// Unlike resolveProject, a sync preview must never register a new mapping.
+// Recheck both identities under the store lock, including on apply.
+export async function syncProject(db: Surreal, cwd: string, project: string, alias?: string): Promise<string | undefined> {
+  const { root, origin } = await locate(cwd);
+  const marker = await readMarker(join(root, ".pi", "smart-mem-id"));
+  if (!marker) return;
+  const [registered, remotes] = await db.query<[string | undefined, RecordId[]]>(`
+    SELECT VALUE project FROM ONLY $marker;
+    SELECT VALUE id FROM smart_project_remote WHERE project = $project;`, {
+    marker: new RecordId("smart_project", marker), project,
+  });
+  // A marker created for a previously known origin can be unregistered.
+  if ((registered ?? marker) !== project) return;
+  if (origin) {
+    const { stdout } = await git(root, "config", "--null", "--get-all", "remote.origin.url");
+    if (stdout !== `${origin}\0`) return;
+    const key = originKey(origin, root);
+    if (!remotes.some((id) => id.id === key)) return;
+    if (!alias && remotes.length === 1) {
+      const network = /^(?:https?|ssh|git):\/\/[^/]+\/[^/]/i.test(origin)
+        || /^(?:[^@/:]+@)?(?:\[[^\]]+\]|[\w.-]{2,}):[^/:\\]/.test(origin);
+      if (network && !/[\\\s?#]|(?:^|[/:])\.{1,2}(?:\/|$)/.test(origin)) return key;
+    }
+  }
+  if (alias && /^[a-z0-9][a-z0-9_-]{2,63}$/.test(alias)) return createHash("sha256").update(`alias:${alias}`).digest("hex");
 }
 
 export async function resolveProject(cwd: string, dbPath: string): Promise<string> {

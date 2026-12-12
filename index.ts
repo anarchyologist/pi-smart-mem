@@ -24,6 +24,8 @@ import { detectTrigger, injectionText, newReport, reviewTask, reviewTitle, runMo
 import { reviewEvidence } from "./src/review-evidence.ts";
 import { chooseEmbeddingModel, enableWindowsGpu, openSettings, prompt, SettingsFile, type Settings } from "./src/settings.ts";
 import { SharedEmbeddings } from "./src/shared-embeddings.ts";
+import { syncCommand } from "./src/sync-command.ts";
+import { SyncError } from "./src/sync-files.ts";
 
 const injectedType = "smart-mem-injection";
 const initialType = "smart-mem-initial";
@@ -644,6 +646,21 @@ export default function smartMemory(pi: ExtensionAPI): void {
         if (!ctx.hasUI) throw new Error("Smart Mem setup requires interactive Pi");
         await setup(ctx);
       } catch (error) { reportError(ctx, error); }
+    },
+  });
+  registerCommand(commands.sync, {
+    description: "Review memory sync with a private folder [status|preview|conflicts|review] [global|map]",
+    handler: async (args, ctx) => {
+      await ctx.waitForIdle();
+      if (!ctx.hasUI) return;
+      if (!activePreset) return ctx.ui.notify(`Set up Smart Mem with /${commands.setup} first.`, "error");
+      try {
+        await syncCommand(args, ctx, getStore(), embed);
+        await refreshCounts(ctx);
+      } catch (error) {
+        // Never forward untrusted file contents, Git URLs or database errors to diagnostics.
+        ctx.ui.notify(error instanceof SyncError ? error.message : "Sync stopped. Check the folder, local model and project mapping (use map without a unique network origin). Preview before retrying.", "error");
+      }
     },
   });
   registerCommand(commands.settings, {

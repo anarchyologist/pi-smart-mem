@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { RecordId, type Surreal } from "surrealdb";
+import { NotFoundError, RecordId, type Surreal } from "surrealdb";
+import { syncProject } from "./project.ts";
 import { DEFAULT_DATABASE_PATH, withDatabase } from "./database.ts";
 import { commands } from "./commands.ts";
 import { freshSchema, migrateSchema, type SchemaMigrationObserver } from "./schema-migrations.ts";
@@ -14,6 +15,10 @@ export type Embedding = { model: string; values: readonly number[] };
 export type Memory = { id: string; text: string; kind: MemoryKind; project?: string; scope: Scope; weight: number; revisedAt: number };
 export type Draft = { scope: Scope; kind: MemoryKind; text: string };
 export type LinkPair = { from: string; to: string };
+export type SyncScope = { scope: "global" } | { scope: "project"; cwd: string; alias?: string };
+export type SyncBinding = { key: string; local: string; base: string | null };
+export type SyncSnapshot = { channel: string; notes: Memory[]; bindings: SyncBinding[] };
+type SyncMutation = { text: string; kind: MemoryKind; embedding: Embedding } | null;
 type StoredMemory = Omit<Memory, "id" | "scope"> & { id: RecordId<"memory", string> };
 type Search = { text: string; embedding: Embedding; limit: number; scope?: Scope; kind?: MemoryKind };
 type Bindings = Record<string, unknown>;
@@ -436,6 +441,49 @@ export class MemoryStore {
       : selection === "unchecked-conflicts" ? " AND conflictChecked != true" : "";
     const [rows] = await this.#use((db) => db.query<[StoredMemory[]]>(`SELECT ${projection} FROM memory WHERE ${filter}${pending} ORDER BY id`, this.#bind({})).collect());
     return rows.map(memory);
+  }
+
+  // Hold the normal database lock from the final comparison through commit.
+  // Approval and embedding generation happen outside this critical section.
+  async withSync<T>(target: SyncScope, run: (snapshot: SyncSnapshot,
+    save: (binding: SyncBinding, mutation?: SyncMutation) => Promise<void>) => Promise<T>): Promise<T> {
+    return this.#use(async (db) => {
+      const project = target.scope === "project" ? this.#project : undefined;
+      const channel = target.scope === "global" ? "global" : project && await syncProject(db, target.cwd, project, target.alias);
+      if (!channel) throw new Error("Unresolved sync project");
+      let bindings: SyncBinding[] = [];
+      try {
+        const [rows] = await db.query<[(SyncBinding & { channel: string; project?: string })[]]>(`
+          SELECT key, local, base, channel, project FROM smart_sync WHERE channel = $channel OR project = $project ORDER BY key`, { channel, project });
+        if (rows.some((row) => row.channel !== channel || row.project !== project)) throw new Error("Conflicting sync mapping");
+        bindings = rows.map(({ key, local, base }) => ({ key, local, base }));
+      } catch (error) {
+        if (!(error instanceof NotFoundError) || error.tableName !== "smart_sync") throw error;
+      }
+      const [rows] = await db.query<[StoredMemory[]]>(`SELECT ${projection} FROM memory WHERE project = $project ORDER BY id`, { project });
+      const notes = rows.map(memory);
+      return run({ channel, notes, bindings }, async ({ key, local, base }, mutation) => {
+        let write = "";
+        if (mutation !== undefined) {
+          const exists = notes.some((note) => note.id === local);
+          if (mutation) {
+            await assertEmbedding(db, mutation.embedding);
+            const field = await activeField(db);
+            write = exists ? `UPDATE $id SET consolidated = NONE, linkChecked = NONE, conflictChecked = NONE,
+              revisedAt = time::millis(), text = $text, kind = $kind, ${field} = $embedding WHERE project = $project;`
+              : `CREATE $id SET text = $text, kind = $kind, project = $project, ${field} = $embedding;`;
+          } else if (exists) write = "DELETE $id WHERE project = $project;";
+        }
+        await db.query(`BEGIN TRANSACTION;
+          DEFINE TABLE IF NOT EXISTS smart_sync SCHEMALESS PERMISSIONS NONE;
+          ${write}
+          UPSERT $binding SET channel = $channel, project = $project, key = $key, local = $local, base = $base;
+          COMMIT TRANSACTION;`, {
+          id: record(local), binding: new RecordId("smart_sync", `${channel}-${key}`), channel, project, key, local, base,
+          text: mutation?.text, kind: mutation?.kind, embedding: mutation?.embedding.values,
+        });
+      });
+    });
   }
 
   async markConsolidated(note: Memory, checked: boolean, signal?: AbortSignal): Promise<void> {

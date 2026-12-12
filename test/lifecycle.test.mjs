@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +22,7 @@ import { prompts, SettingsFile } from "../src/settings.ts";
 
 const hermesNames = ["memory_add", "memory_replace", "memory_remove", "session_search", "memory_search"];
 
-async function fixture(t, { child = false, setup = false, empty = false, hermes = false, mode = "rpc", setWidget = () => {}, select, custom, confirm = false, fauxModels, beforeBind, nativeWorker = false } = {}) {
+async function fixture(t, { child = false, setup = false, empty = false, hermes = false, mode = "rpc", setWidget = () => {}, select, input, custom, confirm = false, fauxModels, beforeBind, nativeWorker = false } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "smart-mem-pi-"));
   const agentDir = join(cwd, "agent");
   const directory = join(agentDir, "pi-smart-mem");
@@ -87,7 +87,7 @@ async function fixture(t, { child = false, setup = false, empty = false, hermes 
     tools: child ? ["psm_memory_read", "psm_skill_save", "psm_skill_remove"] : undefined, noTools: child ? undefined : "builtin" });
   boundSession = session;
   const dialogs = [];
-  const ui = { notify: (...args) => alerts.push(args), setWidget,
+  const ui = { notify: (...args) => alerts.push(args), setWidget, input,
     select: select ?? (async (title, options) => {
       if (!setup) throw new Error("Unexpected setup dialog");
       dialogs.push(title);
@@ -159,10 +159,42 @@ async function waitFor(check, description) {
 }
 const waitForReviews = (manager, count) => waitFor(() => rows(manager).length >= count, `${count} review rows`);
 
+test("sync command keeps previews and cancelled reviews private and publishes only the selected memory", async (t) => {
+  let folder;
+  let approve = false;
+  const messages = [];
+  const { session, alerts, errors, faux, cwd, note, directory } = await fixture(t, {
+    input: async () => folder,
+    select: async (title, options) => title.includes("Apply") ? options[1] : options[0],
+    confirm: async (title, message) => {
+      messages.push(message);
+      return !title.includes("Share this memory") || approve;
+    },
+  });
+  folder = await realpath(await mkdtemp(join(cwd, "sync-")));
+  await session.prompt("/psm-sync status global");
+  await session.prompt("/psm-sync preview global");
+  await session.prompt("/psm-sync conflicts global");
+  await session.prompt("/psm-sync global");
+  assert.ok(messages.some((text) => text.includes(note.text) && text.includes(note.kind)));
+  assert.deepEqual(await readdir(folder), []);
+  approve = true;
+  await session.prompt("/psm-sync review global");
+  const [file] = await readdir(folder);
+  assert.match(file, /^psm-global-/);
+  const raw = await readFile(join(folder, file), "utf8");
+  assert.ok(raw.includes(note.text));
+  assert.doesNotMatch(raw, /Standing pin|weight|embedding/);
+  assert.ok(!(await readFile(join(directory, "smart-mem.log"), "utf8")).includes(note.text));
+  assert.equal(faux.state.callCount, 0);
+  assert.deepEqual(errors, []);
+  assert.ok(alerts.some(([text]) => text.includes("Applied one")));
+});
+
 test("unconfigured startup warns without opening the picker; setup command asks before creating storage", async (t) => {
   const { session, dialogs, directory, alerts, errors, faux } = await fixture(t, { setup: true, nativeWorker: true });
   assert.deepEqual(session.extensionRunner.getRegisteredCommands().map(({ name }) => name).sort(), [
-    "psm-cleanup-conflicts", "psm-consolidate", "psm-inject", "psm-link", "psm-migrate-hermes", "psm-pin", "psm-reclassify", "psm-settings", "psm-setup",
+    "psm-cleanup-conflicts", "psm-consolidate", "psm-inject", "psm-link", "psm-migrate-hermes", "psm-pin", "psm-reclassify", "psm-settings", "psm-setup", "psm-sync",
   ]);
   assert.deepEqual(dialogs, []);
   assert.ok(alerts.some(([message, level]) => level === "warning" && message.includes("/psm-setup")));
