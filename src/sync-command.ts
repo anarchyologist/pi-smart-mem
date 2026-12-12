@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { stripTerminalSequences, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { SyncError, type Embedding, type MemoryStore, type SyncScope } from "./memory-store.ts";
 import { shareable, syncFolder, type Note } from "./sync-files.ts";
 import { apply, preview, type Change } from "./sync.ts";
@@ -7,20 +7,29 @@ import { apply, preview, type Change } from "./sync.ts";
 function describe(note: Note | null): string {
   if (!note) return "absent / deleted";
   if (!shareable(note.text)) return "private (blocked)";
-  return `${note.kind} ${JSON.stringify(note.text)}`;
+  // Pi trims whitespace at soft wraps. Keep indentation and unusual spaces
+  // unambiguous in the JSON string, even when they fall on a page boundary.
+  const quoted = JSON.stringify(note.text).replace(/(?<=[" ]|\\n|\\t) | (?=[" ]|\\n|\\t)|[^\S ]/gu,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return `${note.kind} ${quoted}`;
+}
+
+function snippet(note: Note | null, width = 54) {
+  return stripTerminalSequences(truncateToWidth(describe(note), width));
 }
 
 // A native select can push the focused row or the start of a long note off
 // screen. Page by terminal rows and only offer actions on the final page.
 async function pick(ctx: ExtensionContext, title: string, options: string[], body = ""): Promise<number> {
   if (ctx.mode !== "tui") {
-    const pages = wrapTextWithAnsi(body, 900);
+    const pages = body.match(/.{1,900}/gsu) ?? [""];
     let page = 0;
     for (;;) {
       const final = page === pages.length - 1;
       const labels = final ? [...options] : ["Next page"];
       if (page) labels.push("Previous page");
-      const selected = await ctx.ui.select(`${title} · ${page + 1}/${pages.length}\n${pages[page]}`, labels);
+      const counter = pages.length > 1 ? ` · ${page + 1}/${pages.length}` : "";
+      const selected = await ctx.ui.select(`${title}${counter}${body ? `\n${pages[page]}` : ""}`, labels);
       if (selected === "Previous page" && page) page--;
       else if (selected === "Next page" && !final) page++;
       else return selected && final ? options.indexOf(selected) : -1;
@@ -41,12 +50,14 @@ async function pick(ctx: ExtensionContext, title: string, options: string[], bod
         const start = Math.max(0, selected - size + 1);
         const visible = page === last ? options.slice(start, start + size) : [];
         const hint = page < last ? "↑↓ pages · Enter next · Esc cancel" : "↑↓ move · Enter select · Esc cancel";
+        let position = last ? `${page + 1}/${last + 1} ` : "";
+        if (visible.length && size < options.length) position += `${selected + 1}/${options.length} `;
         return [theme.fg("accent", "─".repeat(width)), ...heading.map((line) => theme.fg("accent", line)),
           ...lines.slice(page * height, (page + 1) * height), "",
           ...visible.map((label, i) => {
             const active = start + i === selected;
             return theme.fg(active ? "accent" : "text", truncateToWidth(`${active ? "→" : " "} ${label}`, width));
-          }), theme.fg("muted", truncateToWidth(`${last ? `${page + 1}/${last + 1} ` : ""}${hint}`, width))];
+          }), theme.fg("muted", truncateToWidth(position + hint, width))];
       },
       handleInput(data) {
         if (keys.matches(data, "tui.select.cancel")) return done(-1);
@@ -75,7 +86,7 @@ async function review(ctx: ExtensionContext, scope: string, change: Change, read
   const lines = [`Local: ${describe(change.local)}`, ...change.files.map((note, i) => `File ${i + 1}: ${describe(note)}`)];
   if (change.previous) lines.push(`Before deletion: ${describe(change.previous)}`);
   if (!change.choices.length) lines.push("Blocked: check for duplicates, unsafe text or too many versions.");
-  const labels = readOnly ? [] : change.choices.map(({ label, note }) => `${label} · ${truncateToWidth(describe(note ?? summaryNote(change)), 50)}`);
+  const labels = readOnly ? [] : change.choices.map(({ label, note }) => `${label} · ${snippet(note ?? summaryNote(change), 50)}`);
   const selected = await pick(ctx, `${scope} · ${change.action}`, [labels.length ? "Cancel" : "Done", ...labels], lines.join("\n"));
   return selected > 0 ? selected - 1 : undefined;
 }
@@ -116,7 +127,7 @@ export async function syncCommand(args: string, ctx: ExtensionContext, store: Me
     const labels = list.map((change, i) => {
       const incoming = change.action === "Import" ? change.files[0] : null;
       const action = change.choices[0]?.note === null ? `${change.action} deletion` : change.action;
-      return `${i + 1}. ${action} · ${truncateToWidth(describe(incoming ?? summaryNote(change)), 54)}`;
+      return `${i + 1}. ${action} · ${snippet(incoming ?? summaryNote(change))}`;
     });
     if (mode !== "conflicts" && shares.length) labels.push(`Browse private memories (${shares.length})`);
     if (!labels.length) return ui.notify(summary, "info");
@@ -124,7 +135,7 @@ export async function syncCommand(args: string, ctx: ExtensionContext, store: Me
     if (picked < 0) return;
     let change = list[picked];
     if (!change) {
-      const options = shares.map((item, i) => `${i + 1}. ${truncateToWidth(describe(item.local), 54)}`);
+      const options = shares.map((item, i) => `${i + 1}. ${snippet(item.local)}`);
       change = shares[await pick(ctx, `${scope} · Select a private memory`, options)];
     }
     if (!change) return;
@@ -133,8 +144,12 @@ export async function syncCommand(args: string, ctx: ExtensionContext, store: Me
     const choice = change.choices[index];
     let warning = choice.publish ? "Shared history is permanent. Exclude secrets and device details." : "Imported text can be recalled by Pi.";
     if (!choice.note) warning = "Deletion is permanent for this shared identity. Earlier versions remain in the folder.";
-    const snippet = truncateToWidth(describe(choice.note ?? summaryNote(change)), 80);
-    if (!await ui.confirm(`${scope} · ${choice.label}?`, `${snippet}\n${folder.path}\n${warning}`)) return;
+    const title = `${scope} · ${choice.label}?`;
+    const body = `${snippet(choice.note ?? summaryNote(change), 80)}\n${folder.path}\n${warning}`;
+    const approved = ctx.mode === "tui"
+      ? await pick(ctx, title, ["Cancel", "Confirm"], body) === 1
+      : await ui.confirm(title, body);
+    if (!approved) return;
     await apply(store, target, folder, channel, change, index, embed);
     ui.notify(`${scope} · Applied one reviewed change.`, "info");
   }

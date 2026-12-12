@@ -261,7 +261,7 @@ test("interrupted first publication preserves deletion and an unpublished reserv
 test("narrow terminal keeps focus visible and allows revisiting wide text before approval", async (t) => {
   const { device, folder } = await fixture(t);
   const a = await device();
-  for (let i = 0; i < 10; i++) await a.add(`Start ${i} ${"界".repeat(500)} End`);
+  for (let i = 0; i < 10; i++) await a.add(`Use this example code:\n        const result = ${i}; ${"界".repeat(500)} End`);
   let dialog = 0;
   const ui = { input: () => folder.path, confirm: () => true, custom: (create) => {
     let result;
@@ -273,21 +273,27 @@ test("narrow terminal keeps focus visible and allows revisiting wide text before
       return lines.join("\n");
     };
     const first = screen();
-    if (++dialog === 2) assert.match(first, /→ 1\. note/);
+    if (++dialog === 2) assert.match(first, /→ 1\. note[\s\S]*1\/10/);
     if (dialog === 3) {
-      assert.match(first, /Start/);
+      assert.ok(first.replaceAll("\n", "").includes("\\u0020".repeat(8)));
       view.handleInput("down");
       assert.notEqual(screen(), first);
       view.handleInput("up");
       assert.equal(screen(), first);
       for (let i = 0; i < 30 && !screen().includes("Cancel"); i++) view.handleInput("down");
       assert.match(screen(), /End[\s\S]*→ Cancel/);
+      view.handleInput("down");
+    }
+    if (dialog === 4) {
+      assert.match(first, /Global · Share this memory\?/);
+      for (let i = 0; i < 10 && !screen().includes("→ Cancel"); i++) view.handleInput("down");
+      assert.match(screen(), /Global · Share this memory\?[\s\S]*→ Cancel[\s\S]*Confirm/);
     }
     view.handleInput("confirm");
     return result;
   } };
   await syncCommand("global", { mode: "tui", ui }, a.store, embed);
-  assert.equal(dialog, 3);
+  assert.equal(dialog, 4);
   assert.deepEqual(await readdir(folder.path), []);
 });
 
