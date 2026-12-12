@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import type { Embedding, MemoryStore, SyncScope, SyncSnapshot } from "./memory-store.ts";
-import { history, initialKey, revisionId, shareable, SyncError, withWriter, type Folder, type History, type Note, type Revision } from "./sync-files.ts";
+import { SyncError, type Embedding, type MemoryStore, type SyncScope, type SyncSnapshot } from "./memory-store.ts";
+import { history, initialKey, revisionId, shareable, withWriter, type Folder, type History, type Note, type Revision } from "./sync-files.ts";
 
 type Choice = { label: string; note: Note | null; publish: boolean; mutate: boolean };
 export type Change = {
   key: string; localId?: string; local: Note | null; heads: string[]; files: (Note | null)[];
+  previous?: Note;
   action: "Share" | "Export" | "Import" | "Link" | "Conflict"; choices: Choice[];
 };
 const same = (a: Note | null, b: Note | null) => a?.text === b?.text && a?.kind === b?.kind;
@@ -18,7 +19,10 @@ function decide(change: Omit<Change, "action" | "choices">, changedHere: boolean
     // Deletion is terminal. A concurrent edit can be preserved privately by
     // skipping the resolution, but must never bring back a removed identity.
     if (files.includes(null) || (localId && !local)) {
-      return result("Conflict", { label: local ? "Delete local memory and publish deletion" : "Publish deletion", note: null, publish: true, mutate: !!local });
+      const publish = heads.length > 1 || file !== null;
+      let label = local ? "Delete local memory and publish deletion" : "Publish deletion";
+      if (!publish) label = "Delete local memory";
+      return result("Conflict", { label, note: null, publish, mutate: !!local });
     }
     const choices: Choice[] = [];
     if (local && canExport) choices.push({ label: "Publish local version", note: local, publish: true, mutate: false });
@@ -75,7 +79,7 @@ function plan({ channel, notes, bindings }: SyncSnapshot, { revisions, heads }: 
     const matches = new Set(files.flatMap((note) => note ? byText.get(note.text) ?? [] : []));
     // Pair only a unique, unclaimed exact match, and only with approval.
     const [match] = matches;
-    const localId = binding?.local ?? (tips.length === 1 && matches.size === 1 && !claimed.has(match) ? match : undefined);
+    const localId = binding?.local ?? (!files.includes(null) && matches.size === 1 && !claimed.has(match) ? match : undefined);
     const row = localId && local.get(localId);
     const note = row ? { kind: row.kind, text: row.text } : null;
     const base = binding?.base ? revisions.get(binding.base)!.note : null;
@@ -86,19 +90,26 @@ function plan({ channel, notes, bindings }: SyncSnapshot, { revisions, heads }: 
     const conflict = tips.length > 1 || (!same(note, file) && (changedHere && changedThere || !binding && !!note));
     const duplicate = [...matches].some((id) => id !== localId) || files.some((n) => n && owners.get(n.text)!.size > 1);
     const canExport = !note || (byText.get(note.text)!.length === 1 && ![...owners.get(note.text) ?? []].some((owner) => owner !== key));
-    changes.push(decide({ key, heads: tips, files, localId, local: note }, changedHere, conflict, duplicate, canExport));
+    let previous: Note | undefined;
+    if (!note && files.every((n) => !n)) {
+      let ancestor = revisions.get(tips[0])!;
+      while (!ancestor.note) ancestor = revisions.get(ancestor.parents[0])!;
+      previous = ancestor.note;
+    }
+    changes.push(decide({ key, heads: tips, files, localId, local: note, previous }, changedHere, conflict, duplicate, canExport));
   }
   let privateCount = 0;
+  let blocked = 0;
   for (const { id, kind, text } of notes) {
     if (claimed.has(id)) continue;
     privateCount++;
     const key = initialKey(channel, text);
-    if (!shareable(text) || groups.has(key) || owners.has(text) || byText.get(text)!.length > 1) continue;
+    if (!shareable(text) || groups.has(key) || owners.has(text) || byText.get(text)!.length > 1) { blocked++; continue; }
     const note = { kind, text };
     changes.push({ key, heads: [], files: [], localId: id, local: note, action: "Share",
       choices: [{ label: "Share this memory", note, publish: true, mutate: false }] });
   }
-  return { channel, changes, privateCount };
+  return { channel, changes, privateCount, blocked };
 }
 
 export async function preview(store: MemoryStore, target: SyncScope, folder: Folder) {
@@ -112,7 +123,8 @@ export async function apply(store: MemoryStore, target: SyncScope, folder: Folde
   const choice = reviewed.choices[index];
   if (!choice) throw new SyncError("No such sync choice.");
   const embedding = choice.mutate && choice.note ? await embed(choice.note.text) : undefined;
-  await withWriter(folder, (publish) => store.withSync(target, async (snapshot, save) => {
+  if (choice.mutate && choice.note && !embedding) throw new SyncError("Missing local embedding.");
+  await withWriter(folder, (stage) => store.withSync(target, async (snapshot, save) => {
     if (channel !== snapshot.channel) throw new SyncError("Sync scope changed. Review again.");
     const files = await history(folder, channel);
     const current = plan(snapshot, files).changes.find((entry) => entry.key === reviewed.key);
@@ -122,15 +134,13 @@ export async function apply(store: MemoryStore, target: SyncScope, folder: Folde
     const { key, heads } = reviewed;
     const local = reviewed.localId ?? randomUUID();
     let base = heads[0];
+    let publish;
     if (choice.publish) {
       const revision: Revision = { version: 1, channel, key, parents: heads, note: choice.note };
       base = revisionId(revision);
-      // Reserve the association before first publication. Even if the process
-      // dies after linking the file, a subsequent local removal stays a removal.
-      if (!heads.length) await save({ key, local, base: null });
-      await publish(revision, files);
+      publish = await stage(revision, files);
     }
-    if (choice.mutate && choice.note && !embedding) throw new SyncError("Missing local embedding.");
-    await save({ key, local, base }, !choice.mutate ? undefined : choice.note && embedding ? { ...choice.note, embedding } : null);
+    const replacement = choice.note && embedding ? { ...choice.note, embedding } : null;
+    await save({ key, local, base }, choice.mutate ? replacement : undefined, publish);
   }));
 }

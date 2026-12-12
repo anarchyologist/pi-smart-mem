@@ -80,7 +80,7 @@ async function createMarker(path: string, id: string): Promise<void> {
 
 // Unlike resolveProject, a sync preview must never register a new mapping.
 // Recheck both identities under the store lock, including on apply.
-export async function syncProject(db: Surreal, cwd: string, project: string, alias?: string): Promise<string | undefined> {
+export async function syncProject(db: Surreal, cwd: string, project: string, alias?: string) {
   const { root, origin } = await locate(cwd);
   const marker = await readMarker(join(root, ".pi", "smart-mem-id"));
   if (!marker) return;
@@ -96,13 +96,17 @@ export async function syncProject(db: Surreal, cwd: string, project: string, ali
     if (stdout !== `${origin}\0`) return;
     const key = originKey(origin, root);
     if (!remotes.some((id) => id.id === key)) return;
-    if (!alias && remotes.length === 1) {
-      const network = /^(?:https?|ssh|git):\/\/[^/]+\/[^/]/i.test(origin)
-        || /^(?:[^@/:]+@)?(?:\[[^\]]+\]|[\w.-]{2,}):[^/:\\]/.test(origin);
-      if (network && !/[\\\s?#]|(?:^|[/:])\.{1,2}(?:\/|$)/.test(origin)) return key;
+    if (!alias) {
+      // Account-relative SSH paths need an explicit alias. Only the conventional
+      // shared Git service account is portable across SSH and HTTPS.
+      const network = /^(?:https?|git):\/\/[^/]+\/[^/]/i.test(origin)
+        || /^ssh:\/\/git@[^/]+\/[^/]/.test(origin)
+        || /^git@(?:\[[^\]]+\]|[\w.-]+):[^/:\\]/.test(origin);
+      if (!network || /[\\\s?#]|(?:^|[/:])(?:\.{1,2}|~[^/]*)(?:\/|$)/.test(origin)) return;
+      return { channel: key, needsBinding: remotes.length > 1 };
     }
   }
-  if (alias && /^[a-z0-9][a-z0-9_-]{2,63}$/.test(alias)) return createHash("sha256").update(`alias:${alias}`).digest("hex");
+  if (alias && /^[a-z0-9][a-z0-9_-]{2,63}$/.test(alias)) return { channel: createHash("sha256").update(`alias:${alias}`).digest("hex"), needsBinding: false };
 }
 
 export async function resolveProject(cwd: string, dbPath: string): Promise<string> {

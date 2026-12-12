@@ -17,7 +17,7 @@ import { commands } from "./src/commands.ts";
 import { checkFileLockBackend } from "./src/file-lock.ts";
 import { JobQueue } from "./src/job-queue.ts";
 import { MemoryPanel, memoryPanelShortcut, type Activity, type Level } from "./src/memory-panel.ts";
-import { MemoryStore, type Scope } from "./src/memory-store.ts";
+import { MemoryStore, SyncError, type Scope } from "./src/memory-store.ts";
 import { lookupNames, memoryTools, operation, registerTools, sessionSearchTool, toolNames } from "./src/memory-tools.ts";
 import { resolveProject } from "./src/project.ts";
 import { detectTrigger, injectionText, newReport, reviewTask, reviewTitle, runModel, type ModelContext, type RunReport, type Trigger, type UserTrigger } from "./src/review.ts";
@@ -25,7 +25,6 @@ import { reviewEvidence } from "./src/review-evidence.ts";
 import { chooseEmbeddingModel, enableWindowsGpu, openSettings, prompt, SettingsFile, type Settings } from "./src/settings.ts";
 import { SharedEmbeddings } from "./src/shared-embeddings.ts";
 import { syncCommand } from "./src/sync-command.ts";
-import { SyncError } from "./src/sync-files.ts";
 
 const injectedType = "smart-mem-injection";
 const initialType = "smart-mem-initial";
@@ -652,7 +651,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     description: "Review memory sync with a private folder [status|preview|conflicts|review] [global|map]",
     handler: async (args, ctx) => {
       await ctx.waitForIdle();
-      if (!ctx.hasUI) return;
+      if (!ctx.hasUI) return reportError(ctx, new Error("Smart Mem sync requires interactive Pi"));
       if (!activePreset) return ctx.ui.notify(`Set up Smart Mem with /${commands.setup} first.`, "error");
       try {
         await syncCommand(args, ctx, getStore(), embed);

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { link, lstat, mkdir, open, opendir, realpath, rmdir, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
-import { memoryKinds, type MemoryKind } from "./memory-store.ts";
+import { memoryKinds, SyncError, type MemoryKind } from "./memory-store.ts";
 
 export type Note = { kind: MemoryKind; text: string };
 export type Revision = { version: 1; channel: string; key: string; parents: string[]; note: Note | null };
@@ -15,12 +15,11 @@ const maxHistory = 32 * 1024 * 1024;
 export const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 export const initialKey = (channel: string, text: string) => hash(JSON.stringify([channel, text]));
 export const revisionId = (revision: Revision) => hash(JSON.stringify(revision));
-export class SyncError extends Error {}
 
 // A backstop for common mistakes, not a way to certify arbitrary prose as safe.
 export function shareable(text: string): boolean {
   return !!text.trim() && Buffer.byteLength(text) <= 8192 && !/[\p{Cf}\p{Cs}\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]/u.test(text)
-    && !/(?:^|[\s"'`(=:])(?:[a-z]:[\\/]|\\\\|~?\/[\w.-]+\/)|file:\/\/|:\/\/[^\s/]*@/i.test(text)
+    && !/(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%)[\\/]|(?:^|[\s"'`(=:])(?:[a-z]:[\\/]|\\\\|~?\/[\w.-]+\/)|file:\/\/|:\/\/[^\s/]*@/i.test(text)
     && !/(?:password|passwd|secret|token|api[_ -]?key|authorization)["']?\s*(?:[:=]|\bis\b)|\bbearer\s+|-----BEGIN .*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-|AKIA|xox[baprs]-)[\w-]{8,}/i.test(text);
 }
 
@@ -51,7 +50,7 @@ function parseRevision(raw: string, channel: string, id: string): Revision {
 export async function syncFolder(path: string): Promise<Folder> {
   if (!isAbsolute(path) || /^[\\/]{2}/.test(path) || /[\p{C}\u2028\u2029]/u.test(path)) throw new SyncError("Choose an absolute local folder path.");
   const dir = resolve(path);
-  const stat = await lstat(dir);
+  const stat = await lstat(dir).catch(() => { throw new SyncError("Folder not found or inaccessible. Check the absolute path."); });
   if (!stat.isDirectory() || await realpath(dir) !== dir) throw new SyncError("Use the real folder path, not a symlink.");
   return { path: dir, device: stat.dev, inode: stat.ino };
 }
@@ -70,7 +69,7 @@ export async function history(folder: Folder, channel: string): Promise<History>
   for await (const entry of await opendir(folder.path)) {
     if (!entry.name.toLowerCase().startsWith(prefix)) continue;
     const id = entry.name.slice(prefix.length, -5);
-    if (entry.name !== `${prefix}${id}.json` || !digest.test(id) || !entry.isFile() || revisions.size >= maxRevisions) throw invalid();
+    if (entry.name !== `${prefix}${id}.json` || !digest.test(id) || revisions.size >= maxRevisions) throw invalid();
     const path = join(folder.path, entry.name);
     const info = await lstat(path);
     total += info.size;
@@ -99,11 +98,12 @@ export async function history(folder: Folder, channel: string): Promise<History>
 
 // Serialize cooperating writers across databases. A crash leaves a visible
 // recovery step, not a timeout that could steal a live writer's lock.
-export async function withWriter<T>(folder: Folder, action: (publish: (revision: Revision, files: History) => Promise<void>) => Promise<T>): Promise<T> {
+export async function withWriter<T>(folder: Folder, action: (stage: (revision: Revision, files: History) => Promise<() => Promise<void>>) => Promise<T>): Promise<T> {
   await checkFolder(folder);
   const lock = join(folder.path, ".psm-writing");
   try { await mkdir(lock, { mode: 0o700 }); }
   catch { throw new SyncError("Cannot lock folder. Check permissions or an interrupted .psm-writing directory."); }
+  const temp = join(lock, randomUUID());
   try {
     return await action(async (revision, files) => {
       await checkFolder(folder);
@@ -113,10 +113,15 @@ export async function withWriter<T>(folder: Folder, action: (publish: (revision:
         throw new SyncError("Sync history limit reached. No revision published.");
       }
       parseRevision(raw, revision.channel, id);
-      const temp = join(lock, randomUUID());
       await writeFile(temp, raw + "\n", { mode: 0o600, flag: "wx", flush: true });
-      try { await link(temp, join(folder.path, `psm-${revision.channel}-${id}.json`)); }
-      finally { await unlink(temp); }
+      // Only a failed link counts as a failed publication, not cleanup errors.
+      return async () => {
+        await checkFolder(folder);
+        await link(temp, join(folder.path, `psm-${revision.channel}-${id}.json`));
+      };
     });
-  } finally { await rmdir(lock); }
+  } finally {
+    await unlink(temp).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
+    await rmdir(lock);
+  }
 }

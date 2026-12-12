@@ -163,9 +163,13 @@ test("sync command keeps previews and cancelled reviews private and publishes on
   let folder;
   let approve = false;
   const messages = [];
-  const { session, alerts, errors, faux, cwd, note, directory } = await fixture(t, {
+  const { session, alerts, errors, faux, cwd, note, directory, store: storeForSync } = await fixture(t, {
     input: async () => folder,
-    select: async (title, options) => title.includes("Apply") ? options[1] : options[0],
+    select: async (title, options) => {
+      messages.push(title);
+      if (options[0] === "Cancel") return options[1];
+      return options[0];
+    },
     confirm: async (title, message) => {
       messages.push(message);
       return !title.includes("Share this memory") || approve;
@@ -179,10 +183,13 @@ test("sync command keeps previews and cancelled reviews private and publishes on
   assert.ok(messages.some((text) => text.includes(note.text) && text.includes(note.kind)));
   assert.deepEqual(await readdir(folder), []);
   approve = true;
+  await storeForSync.add({ scope: "global", kind: "note", text: "Another example" }, { model: models[0].model, values: [1, ...Array(models[0].dimensions - 1).fill(0)] });
   await session.prompt("/psm-sync review global");
-  const [file] = await readdir(folder);
+  const files = await readdir(folder);
+  assert.equal(files.length, 2);
+  const [file] = files;
   assert.match(file, /^psm-global-/);
-  const raw = await readFile(join(folder, file), "utf8");
+  const raw = (await Promise.all(files.map((name) => readFile(join(folder, name), "utf8")))).join("");
   assert.ok(raw.includes(note.text));
   assert.doesNotMatch(raw, /Standing pin|weight|embedding/);
   assert.ok(!(await readFile(join(directory, "smart-mem.log"), "utf8")).includes(note.text));

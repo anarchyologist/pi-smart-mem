@@ -9,6 +9,7 @@ import { withDatabase } from "../src/database.ts";
 import { MemoryStore } from "../src/memory-store.ts";
 import { resolveProject } from "../src/project.ts";
 import { apply, preview } from "../src/sync.ts";
+import { syncCommand } from "../src/sync-command.ts";
 import { history, revisionId, shareable, syncFolder, withWriter } from "../src/sync-files.ts";
 
 const exec = promisify(execFile);
@@ -101,8 +102,16 @@ test("explicit project mapping is one-to-one and unavailable for an unknown or c
   const file = await device("../local.git");
   await assert.rejects(file.preview());
   const repo = await device("https://example.test/one");
+  await repo.add("Bound");
+  await repo.accept("Share");
   await git(repo.cwd, "remote", "set-url", "origin", "https://example.test/two");
   await assert.rejects(repo.preview());
+  await resolveProject(repo.cwd, repo.path);
+  await assert.rejects(repo.preview());
+  await git(repo.cwd, "remote", "set-url", "origin", "https://example.test/one");
+  assert.deepEqual((await repo.preview()).changes, []);
+  const relative = await device("user@example.test:repos/service.git");
+  await assert.rejects(relative.preview(), /network project/);
 });
 
 test("consolidation and deletions survive reopen and cannot be undone by stale files", async (t) => {
@@ -155,6 +164,15 @@ test("divergent offline edits preserve both heads and require explicit resolutio
   const { changes: [conflict] } = await a.preview();
   assert.equal(conflict.action, "Conflict");
   assert.deepEqual(conflict.files.map((file) => file.text).sort(), ["First edit", "Second edit"]);
+  const c = await device();
+  const existing = await c.add("First edit");
+  const pairing = (await c.preview()).changes[0];
+  assert.equal(pairing.localId, existing.id);
+  assert.equal(pairing.choices.length, 3);
+  const files = await readdir(folder.path);
+  const second = pairing.choices.findIndex((choice) => choice.note.text === "Second edit");
+  await assert.rejects(c.accept("Conflict", folder, second, async () => ({ ...vector, model: "wrong" })), /match/);
+  assert.deepEqual(await readdir(folder.path), files);
   await a.accept("Conflict");
   await b.accept("Import");
   assert.equal((await b.list())[0].text, "First edit");
@@ -163,8 +181,10 @@ test("divergent offline edits preserve both heads and require explicit resolutio
   await a.accept("Export");
   assert.equal((await b.preview()).changes[0].action, "Conflict");
   await b.accept("Conflict");
-  await a.accept("Import");
+  await a.store.replace(note.id, "Fourth edit", vector);
+  await a.accept("Conflict");
   assert.deepEqual(await a.list(), []);
+  assert.deepEqual((await b.preview()).changes, []);
 });
 
 test("duplicate matches require explicit linking and ambiguous duplicates fail closed", async (t) => {
@@ -206,23 +226,73 @@ test("stale local and folder previews, writer races and failed embeddings never 
   assert.deepEqual((await b.preview()).changes, []);
 });
 
-test("a failed checkpoint after publication does not resurrect a removed memory", async (t) => {
+test("interrupted first publication preserves deletion and an unpublished reservation can be rebound", async (t) => {
   const { device, folder } = await fixture(t);
   const a = await device();
+  const b = await device();
   const note = await a.add("Interrupted");
-  const { changes, channel } = await a.preview();
-  const interrupted = { withSync: (target, run) => a.store.withSync(target, (snapshot, save) => run(snapshot, async (binding) => {
-    if (binding.base) throw new Error("interrupted");
-    await save(binding);
-  })) };
-  await assert.rejects(apply(interrupted, global, folder, channel, changes[0], 0, embed), /interrupted/);
+  const peer = await b.add(note.text);
+  await b.store.reclassify([{ note: peer, kind: "guideline" }]);
+  await b.accept("Share");
+  // Abort the checkpoint transaction after publication, leaving only the reservation.
+  await withDatabase(a.path, false, (db) => db.query(`DEFINE TABLE smart_sync SCHEMALESS PERMISSIONS NONE;
+    DEFINE EVENT interrupt ON smart_sync WHEN $after.base != NULL THEN { THROW 'interrupted'; };`).collect());
+  await assert.rejects(a.accept("Conflict"), /interrupted/);
+  await withDatabase(a.path, false, (db) => db.query("REMOVE EVENT interrupt ON smart_sync").collect());
   await a.store.remove(note.id);
   await a.accept("Conflict");
   assert.deepEqual((await a.preview()).changes, []);
+  const next = await a.add("Another");
+  const { changes: [change] } = await a.preview();
+  const binding = { key: change.key, local: next.id, base: null };
+  await a.store.withSync(global, (_, save) => assert.rejects(save(binding, undefined, async () => { throw new Error("link failed"); }), /link failed/));
+  assert.equal(await a.store.withSync(global, async (s) => s.bindings.length), 1);
+  await a.store.withSync(global, (_, save) => save(binding));
+  await a.store.replace(next.id, "New text", vector);
+  await a.accept("Share");
+  await b.add("Another");
+  await b.accept("Share");
+  assert.equal((await a.preview()).changes[0].action, "Import");
+  await a.store.replaceImportedData({ memories: [{ text: "New text", kind: "note", embedding: vector }], pins: [], skills: [], unmatchedProjects: [] }, true);
+  assert.deepEqual((await a.preview()).changes.map((c) => c.action).sort(), ["Import", "Link"]);
+  assert.ok((await readdir(folder.path)).length > 0);
+});
+
+test("narrow terminal keeps focus visible and allows revisiting wide text before approval", async (t) => {
+  const { device, folder } = await fixture(t);
+  const a = await device();
+  for (let i = 0; i < 10; i++) await a.add(`Start ${i} ${"界".repeat(500)} End`);
+  let dialog = 0;
+  const ui = { input: () => folder.path, confirm: () => true, custom: (create) => {
+    let result;
+    const view = create({ terminal: { rows: 16 }, requestRender() {} }, { fg: (_, text) => text },
+      { matches: (data, name) => name === `tui.select.${data}` }, (value) => { result = value; });
+    const screen = () => {
+      const lines = view.render(40);
+      assert.ok(lines.length <= 13);
+      return lines.join("\n");
+    };
+    const first = screen();
+    if (++dialog === 2) assert.match(first, /→ 1\. note/);
+    if (dialog === 3) {
+      assert.match(first, /Start/);
+      view.handleInput("down");
+      assert.notEqual(screen(), first);
+      view.handleInput("up");
+      assert.equal(screen(), first);
+      for (let i = 0; i < 30 && !screen().includes("Cancel"); i++) view.handleInput("down");
+      assert.match(screen(), /End[\s\S]*→ Cancel/);
+    }
+    view.handleInput("confirm");
+    return result;
+  } };
+  await syncCommand("global", { mode: "tui", ui }, a.store, embed);
+  assert.equal(dialog, 3);
+  assert.deepEqual(await readdir(folder.path), []);
 });
 
 test("rejects unsafe prose, malformed or linked revisions, wrong channels and swapped folders", async (t) => {
-  for (const value of ["api_key=fixture", "Bearer fixture", "C:\\Users\\test", "~/private/data", "https://name@example.test", "a\x1b[2J", "a\u202eb", "a".repeat(8193)]) assert.equal(shareable(value), false);
+  for (const value of ["api_key=fixture", "Bearer fixture", "C:\\Users\\test", "~/private/data", "~/.widgets", "$HOME/alpha/notes", "https://name@example.test", "a\x1b[2J", "a\u202eb", "a".repeat(8193)]) assert.equal(shareable(value), false);
   const { device, folder, root } = await fixture(t);
   const a = await device();
   await a.add("Example");

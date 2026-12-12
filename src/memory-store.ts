@@ -15,6 +15,7 @@ export type Embedding = { model: string; values: readonly number[] };
 export type Memory = { id: string; text: string; kind: MemoryKind; project?: string; scope: Scope; weight: number; revisedAt: number };
 export type Draft = { scope: Scope; kind: MemoryKind; text: string };
 export type LinkPair = { from: string; to: string };
+export class SyncError extends Error {}
 export type SyncScope = { scope: "global" } | { scope: "project"; cwd: string; alias?: string };
 export type SyncBinding = { key: string; local: string; base: string | null };
 export type SyncSnapshot = { channel: string; notes: Memory[]; bindings: SyncBinding[] };
@@ -68,6 +69,7 @@ function validateEmbedding(space: EmbeddingSpace, embedding: Embedding): void {
   }
 }
 
+const syncTable = "DEFINE TABLE IF NOT EXISTS smart_sync SCHEMALESS PERMISSIONS NONE;";
 const inventoryTables = ["memory", "smart_skill", "smart_pin"];
 const dataTables = ["memory_link", "memory_incident", ...inventoryTables, "smart_transcript"];
 
@@ -172,6 +174,7 @@ export class MemoryStore {
       await db.query("DEFINE TABLE IF NOT EXISTS smart_project SCHEMALESS");
       signal?.throwIfAborted();
       await db.query(`BEGIN TRANSACTION;
+        ${force ? `${syncTable} DELETE smart_sync;` : ""}
         ${dataTables.map((table) => `DELETE ${table};`).join("\n")}
         FOR $note IN $memories { CREATE memory CONTENT $note; };
         FOR $skill IN $skills { CREATE smart_skill CONTENT $skill; };
@@ -446,23 +449,25 @@ export class MemoryStore {
   // Hold the normal database lock from the final comparison through commit.
   // Approval and embedding generation happen outside this critical section.
   async withSync<T>(target: SyncScope, run: (snapshot: SyncSnapshot,
-    save: (binding: SyncBinding, mutation?: SyncMutation) => Promise<void>) => Promise<T>): Promise<T> {
+    save: (binding: SyncBinding, mutation?: SyncMutation, publish?: () => Promise<void>) => Promise<void>) => Promise<T>): Promise<T> {
     return this.#use(async (db) => {
       const project = target.scope === "project" ? this.#project : undefined;
-      const channel = target.scope === "global" ? "global" : project && await syncProject(db, target.cwd, project, target.alias);
-      if (!channel) throw new Error("Unresolved sync project");
+      const mapping = target.scope === "global" ? { channel: "global", needsBinding: false } : project && await syncProject(db, target.cwd, project, target.alias);
+      if (!mapping) throw new SyncError("No unique network project. Check your Git origin and project marker or use /psm-sync map.");
+      const { channel, needsBinding } = mapping;
       let bindings: SyncBinding[] = [];
       try {
         const [rows] = await db.query<[(SyncBinding & { channel: string; project?: string })[]]>(`
           SELECT key, local, base, channel, project FROM smart_sync WHERE channel = $channel OR project = $project ORDER BY key`, { channel, project });
-        if (rows.some((row) => row.channel !== channel || row.project !== project)) throw new Error("Conflicting sync mapping");
+        if (rows.some((row) => row.channel !== channel || row.project !== project)) throw new SyncError("Conflicting sync mapping. Use the original project and alias or Git origin.");
         bindings = rows.map(({ key, local, base }) => ({ key, local, base }));
       } catch (error) {
         if (!(error instanceof NotFoundError) || error.tableName !== "smart_sync") throw error;
       }
+      if (needsBinding && !bindings.length) throw new SyncError("Several Git origins identify this project. Use /psm-sync map.");
       const [rows] = await db.query<[StoredMemory[]]>(`SELECT ${projection} FROM memory WHERE project = $project ORDER BY id`, { project });
       const notes = rows.map(memory);
-      return run({ channel, notes, bindings }, async ({ key, local, base }, mutation) => {
+      return run({ channel, notes, bindings }, async ({ key, local, base }, mutation, publish) => {
         let write = "";
         if (mutation !== undefined) {
           const exists = notes.some((note) => note.id === local);
@@ -474,12 +479,23 @@ export class MemoryStore {
               : `CREATE $id SET text = $text, kind = $kind, project = $project, ${field} = $embedding;`;
           } else if (exists) write = "DELETE $id WHERE project = $project;";
         }
-        await db.query(`BEGIN TRANSACTION;
-          DEFINE TABLE IF NOT EXISTS smart_sync SCHEMALESS PERMISSIONS NONE;
-          ${write}
-          UPSERT $binding SET channel = $channel, project = $project, key = $key, local = $local, base = $base;
-          COMMIT TRANSACTION;`, {
-          id: record(local), binding: new RecordId("smart_sync", `${channel}-${key}`), channel, project, key, local, base,
+        const binding = new RecordId("smart_sync", `${channel}-${key}`);
+        const params = { binding, channel, project, key, local, base };
+        const checkpoint = `DELETE smart_sync WHERE channel = $channel AND local = $local AND base = NULL AND key != $key;
+          UPSERT $binding SET channel = $channel, project = $project, key = $key, local = $local, base = $base;`;
+        if (publish) {
+          // Reserve new associations before the atomic link, including the first
+          // resolution of a duplicate. A crash after linking must not lose a deletion.
+          const reserve = notes.some((note) => note.id === local) && !bindings.some((row) => row.key === key && row.local === local);
+          if (reserve) await db.query(`BEGIN TRANSACTION; ${syncTable} ${checkpoint} COMMIT TRANSACTION;`, { ...params, base: null });
+          try { await publish(); }
+          catch (error) {
+            if (reserve) await db.query("DELETE $binding WHERE base = NULL", { binding });
+            throw error;
+          }
+        }
+        await db.query(`BEGIN TRANSACTION; ${syncTable} ${write} ${checkpoint} COMMIT TRANSACTION;`, {
+          id: record(local), ...params,
           text: mutation?.text, kind: mutation?.kind, embedding: mutation?.embedding.values,
         });
       });
