@@ -9,7 +9,7 @@ function describe(note: Note | null): string {
   if (!shareable(note.text)) return "private (blocked)";
   // Pi trims whitespace at soft wraps. Keep indentation and unusual spaces
   // unambiguous in the JSON string, even when they fall on a page boundary.
-  const quoted = JSON.stringify(note.text).replace(/(?<=[" ]|\\n|\\t) | (?=[" ]|\\n|\\t)|[^\S ]/gu,
+  const quoted = JSON.stringify(note.text).replace(/(?<=^"| |\\n|\\t) | (?= |"$|\\n|\\t)|[^\S ]|␠/gu,
     (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
   return `${note.kind} ${quoted}`;
 }
@@ -18,11 +18,26 @@ function snippet(note: Note | null, width = 54) {
   return stripTerminalSequences(truncateToWidth(describe(note), width));
 }
 
+// A CJK break and a word break can look identical. Reserve a column to
+// show a space removed by the wrapper. Literal ␠ in a note is JSON-escaped.
+function reviewLines(body: string, width: number) {
+  return body.split("\n").flatMap((line) => {
+    let offset = 0;
+    return wrapTextWithAnsi(line, Math.max(1, width - 1)).map((part) => {
+      offset += part.length;
+      if (line[offset] !== " ") return part;
+      offset++;
+      return `${part}␠`;
+    });
+  });
+}
+
 // A native select can push the focused row or the start of a long note off
 // screen. Page by terminal rows and only offer actions on the final page.
 async function pick(ctx: ExtensionContext, title: string, options: string[], body = ""): Promise<number> {
   if (ctx.mode !== "tui") {
-    const pages = body.match(/.{1,900}/gsu) ?? [""];
+    // Keep each JSON escape on one page.
+    const pages = body.match(/(?:\\u[0-9a-f]{4}|\\.|[^\\]){1,900}/gsu) ?? [""];
     let page = 0;
     for (;;) {
       const final = page === pages.length - 1;
@@ -42,7 +57,7 @@ async function pick(ctx: ExtensionContext, title: string, options: string[], bod
         const rows = tui.terminal.rows;
         if (layout !== `${width}:${rows}`) { page = 0; layout = `${width}:${rows}`; }
         const heading = wrapTextWithAnsi(title, width);
-        const lines = body ? wrapTextWithAnsi(body, width) : [];
+        const lines = body ? reviewLines(body, width) : [];
         const available = Math.max(2, rows - heading.length - 7);
         size = Math.min(8, options.length, Math.ceil(available / 2));
         const height = available - size;

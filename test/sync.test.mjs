@@ -297,6 +297,22 @@ test("narrow terminal keeps focus visible and allows revisiting wide text before
   assert.deepEqual(await readdir(folder.path), []);
 });
 
+test("review distinguishes a space at a wide-character line break from no space", async (t) => {
+  const { device, folder } = await fixture(t);
+  for (const space of [" ", ""]) {
+    const a = await device();
+    await a.add(`${"x".repeat(28)} rg${space}测试`);
+    let screen, dialog = 0;
+    const ui = { input: () => folder.path, confirm: () => true, custom(create) {
+      const view = create({ terminal: { rows: 16 } }, { fg: (_, text) => text });
+      screen = view.render(45).join("\n");
+      return ++dialog < 3 ? 0 : -1;
+    } };
+    await syncCommand("global", { mode: "tui", ui }, a.store, embed);
+    assert.match(screen, space ? /rg␠\n测试/ : /rg\n测试/);
+  }
+});
+
 test("rejects unsafe prose, malformed or linked revisions, wrong channels and swapped folders", async (t) => {
   for (const value of ["api_key=fixture", "Bearer fixture", "C:\\Users\\test", "~/private/data", "~/.widgets", "$HOME/alpha/notes", "https://name@example.test", "a\x1b[2J", "a\u202eb", "a".repeat(8193)]) assert.equal(shareable(value), false);
   const { device, folder, root } = await fixture(t);
