@@ -134,7 +134,7 @@ async function pausedEmbeddingWorker(directory) {
 const text = (messages) => messages.filter((m) => m.role === "user").map((m) => contentText(m.content)).join("\n");
 const rows = (sessionManager) => sessionManager.getEntries().filter((e) => e.type === "custom" && e.customType === "smart-mem-review").map((e) => e.data);
 const injections = (sessionManager) => sessionManager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "smart-mem-injection");
-const linkInput = (ctx) => JSON.parse(getCurrentSystemPrompt(ctx.messages).match(/^\{"notes":.+$/m)[0]);
+const linkInput = ({ messages }) => JSON.parse(text(messages));
 const linkReply = (links = []) => fauxAssistantMessage(fauxToolCall("psm_select_links", { links }));
 const linkPair = (from, to) => ({ from: from.id, to: to.id });
 const shortLinkContext = [{ id: "short-context", contextWindow: 8_000, maxTokens: 500 }];
@@ -1584,8 +1584,8 @@ test("reclassify can find past owner intent before submitting kind-only updates"
   assert.deepEqual(errors, []);
 });
 
-test("manual and automatic linking judge all eligible targets and revisit only pending sources", async (t) => {
-  const { session, note, faux, directory, cwd, store, errors, alerts } = await fixture(t);
+test("manual and automatic linking ignore long chats, judge all eligible targets and revisit only pending sources", async (t) => {
+  const { session, note, faux, directory, cwd, store, errors, alerts } = await fixture(t, { fauxModels: shortLinkContext });
   const { model, dimensions } = models[0];
   const vector = { model, values: [1, ...Array(dimensions - 1).fill(0)] };
   const orthogonal = { model, values: [0, 1, ...Array(dimensions - 2).fill(0)] };
@@ -1597,11 +1597,20 @@ test("manual and automatic linking judge all eligible targets and revisit only p
   const excluded = await other.add({ scope: "project", kind: "note", text: local.text }, vector);
   const settings = new SettingsFile(directory);
   await settings.update({ initialMessages: 100, periodicTurns: 100 });
+  faux.setResponses([fauxAssistantMessage("Ordinary answer")]);
+  await session.prompt("Unrelated conversation. ".repeat(1500));
   const seen = [];
-  const judge = (...links) => (ctx) => { seen.push(linkInput(ctx)); return linkReply(links); };
+  const judge = (...links) => ({ messages }) => {
+    assert.deepEqual(messages.map(({ role }) => role), ["system", "user"]);
+    assert.doesNotMatch(getCurrentSystemPrompt(messages), /Standing pin fixture|Recall prompt fixture|Unrelated conversation/);
+    assert.deepEqual(getCurrentTools(messages).map(({ name }) => name), ["psm_select_links"]);
+    seen.push(linkInput({ messages }));
+    return linkReply(links);
+  };
   const ids = (notes) => new Set(notes.map(({ id }) => id));
   faux.setResponses([judge(linkPair(local, shared))]);
   await session.prompt("/psm-link");
+  assert.equal(seen.length, 1);
   assert.deepEqual(seen[0].sourceIds, [local.id]);
   assert.deepEqual(ids(seen[0].notes), ids([local, note, shared]));
   assert.deepEqual(await project.related(local.id), [shared]);

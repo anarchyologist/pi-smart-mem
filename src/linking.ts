@@ -1,14 +1,13 @@
-import type { Message } from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { retryDecision, type BatchOptions } from "./maintenance-batch.ts";
 import { traceDecision } from "./maintenance-trace.ts";
 import type { LinkPair, Memory } from "./memory-store.ts";
 import { operation, toolNames } from "./memory-tools.ts";
-import { runnerContext, runModel } from "./review.ts";
+import { runModel } from "./review.ts";
 import { prompt } from "./settings.ts";
 
-export type LinkOptions = BatchOptions & { automatic?: boolean; full?: boolean; messages: Message[] };
+export type LinkOptions = BatchOptions & { automatic?: boolean; full?: boolean };
 type LinkBatch = { left: Memory[]; right?: Memory[]; sourceIds: string[]; oversized?: boolean };
 const describeDecision = "Submit useful link pairs as {from, to}, or submit links: [] when none qualify.";
 const linkParameters = Type.Object({ links: Type.Array(Type.Object({ from: Type.String(), to: Type.String() })) });
@@ -58,9 +57,9 @@ function validatePairs(batch: LinkBatch, pairs: readonly LinkPair[]) {
 
 async function judge(options: LinkOptions, batch: LinkBatch, task: string, fields: { scope: Memory["scope"]; noteIds: string[]; attempt: 1 | 2 }, checked: string[], retry: boolean) {
   if (batch.oversized) throw new Error("Link pair does not fit in the active model's remaining context window");
-  const { ctx, messages, settings, store, signal } = options;
+  const { ctx, settings, store, signal } = options;
   const payload = input(batch);
-  const instruction = [task, JSON.stringify(payload), retry ? retryInstruction : ""].filter(Boolean).join("\n\n");
+  const instruction = retry ? `${task}\n\n${retryInstruction}` : task;
   const trace = traceDecision(settings.debugLogging && !options.automatic ? options.diagnostics : undefined, "linking", fields, payload);
   let links: LinkPair[] | undefined;
   const decision = operation(toolNames.selectLinks, describeDecision, linkParameters, ({ links: proposed }) => {
@@ -68,7 +67,7 @@ async function judge(options: LinkOptions, batch: LinkBatch, task: string, field
     links = proposed;
     return { value: { proposed: proposed.length } };
   });
-  const report = await runModel(ctx, messages, instruction, [decision], { settings, signal, done: () => true, onResponse: trace?.onResponse });
+  const report = await runModel(ctx, [{ role: "user", content: JSON.stringify(payload), timestamp: 0 }], instruction, [decision], { settings, signal, done: () => true, onResponse: trace?.onResponse });
   const failure = report.calls.find(({ isError }) => isError);
   if (failure) throw new Error(`${failure.name}: ${String(failure.result).split("\n\nReceived arguments:\n", 1)[0]}`);
   if (!links) throw new MissingDecision(`Model did not call ${decision.name}`);
@@ -81,12 +80,11 @@ async function judge(options: LinkOptions, batch: LinkBatch, task: string, field
 class MissingDecision extends Error {}
 
 export async function linkMemories(options: LinkOptions) {
-  const { scopes, store, ctx, messages, settings, automatic, full, signal } = options;
+  const { scopes, store, ctx, settings, automatic, full, signal } = options;
   const result = { changes: 0, skipped: 0 };
   const task = [prompt(settings, "precedence"), prompt(settings, "link"), protocol].join("\n\n");
-  const contextTokens = runnerContext(messages, ctx.getSystemPrompt()).reduce((sum, message) => sum + estimateTokens(message), 0);
   const fixed = { name: toolNames.selectLinks, description: describeDecision, parameters: linkParameters };
-  const budget = ctx.model ? ctx.model.contextWindow - ctx.model.maxTokens - contextTokens : Infinity;
+  const budget = ctx.model ? ctx.model.contextWindow - ctx.model.maxTokens : Infinity;
   const fits = (payload: ReturnType<typeof input>) => estimateTokens({ role: "user", content: `${task}\n\n${JSON.stringify(payload)}\n\n${retryInstruction}\n${JSON.stringify(fixed)}`, timestamp: 0 }) <= budget;
 
   for (const scope of scopes) {

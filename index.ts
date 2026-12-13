@@ -599,7 +599,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
       else await indexCurrent(ctx).catch((error) => reportError(ctx, error));
       const settings = await file.read();
       const due = !event.aborted && (turns >= settings.periodicTurns || calls >= settings.periodicCalls);
-      if (pending.length || due || settings.autoLink) {
+      if (pending.length || due) {
         const branch = ctx.sessionManager.getBranch();
         const users = branch.flatMap((entry) => entry.type === "message" && entry.message.role === "user" ? [entry.message.timestamp] : []);
         const active = ctx.sessionManager.buildSessionProjection().messages;
@@ -612,20 +612,23 @@ export default function smartMemory(pi: ExtensionAPI): void {
           turns = 0;
           calls = 0;
         }
-        if (settings.autoLink) queueAutoLink(ctx, settings, messages);
       }
+      if (settings.autoLink) queueAutoLink(ctx, settings);
     } catch (error) { reportError(ctx, error); }
   });
 
-  function queueAutoLink(ctx: ExtensionContext, settings: Settings, messages: Message[]) {
+  function maintenanceModelContext({ model, modelRegistry, thinkingLevel }: ExtensionContext): ModelContext {
+    return { model, modelRegistry, thinkingLevel, getSystemPrompt: () => "" };
+  }
+
+  function queueAutoLink(ctx: ExtensionContext, settings: Settings) {
     const title = "Automatic linking";
-    const systemPrompt = ctx.getSystemPrompt();
-    const modelContext: ModelContext = { model: ctx.model, modelRegistry: ctx.modelRegistry, thinkingLevel: ctx.thinkingLevel, getSystemPrompt: () => systemPrompt };
+    const modelContext = maintenanceModelContext(ctx);
     jobs.enqueue({ title, run: async (signal) => {
       let activity: Activity | undefined;
       try {
         const result = await runMaintenance({ kind: "link", scopes: project ? ["project", "global"] : ["global"], automatic: true, ctx: modelContext, store, settings,
-          messages, signal, progress: (line) => {
+          signal, progress: (line) => {
             activity ??= begin(ctx, title);
             activity?.update(line);
           } });
@@ -841,14 +844,12 @@ export default function smartMemory(pi: ExtensionAPI): void {
       "Consolidate unchecked project memories. Options: global (unchecked in both scopes), full (all project), global full (all in both scopes)", (args, ctx) => {
       const { scopes, full } = maintenanceOptions(project, args, command);
       const target = getStore();
-      const messages = link ? withActiveContext(projected(ctx)) : [];
-      const systemPrompt = link ? ctx.getSystemPrompt() : "";
-      const modelContext = { model: ctx.model, modelRegistry: ctx.modelRegistry, thinkingLevel: ctx.thinkingLevel, getSystemPrompt: () => systemPrompt };
+      const modelContext = maintenanceModelContext(ctx);
       return { kind, scopes, title: link ? "Building memory links" : "Consolidating memories", refresh: !link,
         summary: (changes) => link ? `Created ${changes} memory links` : `Updated ${changes} saved memories`,
         run: async (progress, signal) => {
           const options = { scopes, full, ctx: modelContext, store: target, settings: await file.read(), progress, signal };
-          return link ? runMaintenance({ ...options, kind, messages }) : runMaintenance({ ...options, kind, embed: (text, signal) => embed(text, false, signal) });
+          return link ? runMaintenance({ ...options, kind }) : runMaintenance({ ...options, kind, embed: (text, signal) => embed(text, false, signal) });
         },
       };
     });
