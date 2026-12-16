@@ -86,6 +86,32 @@ test("an origin rewrite invalidates preview and approval even when host and path
   }
 });
 
+test("switching between absolute and home-relative SSH invalidates approval", async (t) => {
+  const { device, folder } = await fixture(t);
+  const a = await device("ssh://git@example.test/srv/team/one.git");
+  await a.add("Use short examples");
+  const { channel, changes: [change] } = await a.preview();
+  await git(a.cwd, "remote", "set-url", "origin", "git@example.test:srv/team/one.git");
+  await assert.rejects(apply(a.store, a.target, folder, channel, change, 0, embed), /Sync scope changed/);
+  assert.deepEqual(await readdir(folder.path), []);
+});
+
+test("a second clone can share local identity without inheriting the absolute SSH pairing channel", async (t) => {
+  const { device, root, folder } = await fixture(t);
+  const origin = "ssh://git@example.test/srv/team/one.git";
+  const a = await device(origin);
+  const { channel } = await a.preview();
+  const b = await device(origin);
+  assert.equal((await b.preview()).channel, channel);
+
+  const cwd = join(root, "relative");
+  await git(root, "init", "-q", cwd);
+  await git(cwd, "remote", "add", "origin", "git@example.test:srv/team/one.git");
+  assert.equal(await resolveProject(cwd, a.path), a.store.project);
+  const relative = await preview(a.store, { scope: "project", cwd }, folder);
+  assert.notEqual(relative.channel, channel);
+});
+
 test("a linked worktree must also have one matching effective origin", async (t) => {
   const { root, device, folder } = await fixture(t);
   const a = await device("https://example.test/team/one.git");

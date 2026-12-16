@@ -111,7 +111,11 @@ export async function syncProject(db: Surreal, cwd: string, project: string) {
       const result = await git(dir, "remote", "get-url", "--all", "origin");
       if (result.stdout !== `${origin}\n`) return;
     }
-    return key;
+    // Local IDs collapse SSH forms, but /path and ~/path can be different
+    // repositories. Pair absolute SSH URLs only with the same explicit URL.
+    return origin.startsWith("ssh://")
+      ? createHash("sha256").update(`ssh-absolute:${origin}`).digest("hex")
+      : key;
   }
 }
 
