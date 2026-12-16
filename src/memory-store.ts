@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { RecordId, type Surreal } from "surrealdb";
+import { NotFoundError, RecordId, type Surreal } from "surrealdb";
+import { syncProject } from "./project.ts";
 import { DEFAULT_DATABASE_PATH, withDatabase } from "./database.ts";
 import { commands } from "./commands.ts";
 import { freshSchema, migrateSchema, type SchemaMigrationObserver } from "./schema-migrations.ts";
@@ -14,6 +15,11 @@ export type Embedding = { model: string; values: readonly number[] };
 export type Memory = { id: string; text: string; kind: MemoryKind; project?: string; scope: Scope; weight: number; revisedAt: number };
 export type Draft = { scope: Scope; kind: MemoryKind; text: string };
 export type LinkPair = { from: string; to: string };
+export class SyncError extends Error {}
+export type SyncScope = { scope: "global" } | { scope: "project"; cwd: string };
+export type SyncBinding = { key: string; local: string; base: string | null };
+export type SyncSnapshot = { channel: string; notes: Memory[]; bindings: SyncBinding[] };
+type SyncMutation = { text: string; kind: MemoryKind; embedding: Embedding } | null;
 type StoredMemory = Omit<Memory, "id" | "scope"> & { id: RecordId<"memory", string> };
 type Search = { text: string; embedding: Embedding; limit: number; scope?: Scope; kind?: MemoryKind };
 type Bindings = Record<string, unknown>;
@@ -63,6 +69,7 @@ function validateEmbedding(space: EmbeddingSpace, embedding: Embedding): void {
   }
 }
 
+const syncTable = "DEFINE TABLE IF NOT EXISTS smart_sync SCHEMALESS PERMISSIONS NONE;";
 const inventoryTables = ["memory", "smart_skill", "smart_pin"];
 const dataTables = ["memory_link", "memory_incident", ...inventoryTables, "smart_transcript"];
 
@@ -74,6 +81,17 @@ async function hasStoredData(db: Surreal): Promise<boolean> {
 export class MemoryStore {
   readonly #project?: string;
   readonly #path: string;
+  // Scheduling hints only. Sync receipts, links, weights and embeddings are not local revisions.
+  readonly #writes = new Map<Scope, symbol>();
+
+  #changed(scope: Scope) { this.#writes.set(scope, Symbol()); }
+
+  // Acknowledge only this snapshot, not a later write during an exchange.
+  pendingWrite(scope: Scope) {
+    const hint = this.#writes.get(scope);
+    if (!hint) return;
+    return () => { if (this.#writes.get(scope) === hint) this.#writes.delete(scope); };
+  }
 
   get project(): string | undefined { return this.#project; }
 
@@ -167,6 +185,7 @@ export class MemoryStore {
       await db.query("DEFINE TABLE IF NOT EXISTS smart_project SCHEMALESS");
       signal?.throwIfAborted();
       await db.query(`BEGIN TRANSACTION;
+        ${force ? `${syncTable} DELETE smart_sync;` : ""}
         ${dataTables.map((table) => `DELETE ${table};`).join("\n")}
         FOR $note IN $memories { CREATE memory CONTENT $note; };
         FOR $skill IN $skills { CREATE smart_skill CONTENT $skill; };
@@ -194,6 +213,7 @@ export class MemoryStore {
         RETURN ${projection}`, {
         id: record(randomUUID()), text: draft.text, kind: draft.kind, project, embedding: embedding.values,
       });
+      this.#changed(draft.scope);
       return memory(row);
     });
   }
@@ -216,12 +236,15 @@ export class MemoryStore {
       await assertEmbedding(db, embedding);
       const field = await activeField(db);
       signal?.throwIfAborted();
-      const [rows] = await db.query<[StoredMemory[]]>(`UPDATE $id SET consolidated = IF text != $text { NONE } ELSE { consolidated },
+      const [rows] = await db.query<[(StoredMemory & { previous: string })[]]>(`UPDATE $id SET consolidated = IF text != $text { NONE } ELSE { consolidated },
         linkChecked = IF text != $text { NONE } ELSE { linkChecked },
         conflictChecked = IF text != $text { NONE } ELSE { conflictChecked },
         revisedAt = IF text != $text { time::millis() } ELSE { revisedAt }, text = $text, ${field} = $embedding
-        WHERE ${visible} RETURN ${projection}`, this.#bind({ id: record(id), text, embedding: embedding.values }));
-      return rows[0] && memory(rows[0]);
+        WHERE ${visible} RETURN ${projection}, $before.text AS previous`, this.#bind({ id: record(id), text, embedding: embedding.values }));
+      if (!rows[0]) return;
+      const note = memory(rows[0]);
+      if (rows[0].previous !== note.text) this.#changed(note.scope);
+      return note;
     });
   }
 
@@ -232,12 +255,13 @@ export class MemoryStore {
       for (const { note, kind } of changes) {
         const current = await this.#read(db, note.id);
         if (current && current.revisedAt === note.revisedAt && current.text === note.text && current.kind === note.kind && current.kind !== kind) {
-          updates.push({ id: record(note.id), kind });
+          updates.push({ id: record(note.id), kind, scope: current.scope });
         }
       }
       if (!updates.length) return 0;
       signal?.throwIfAborted();
       await db.query("BEGIN TRANSACTION; FOR $change IN $updates { UPDATE $change.id SET kind = $change.kind; }; COMMIT TRANSACTION;", { updates });
+      for (const update of updates) this.#changed(update.scope);
       return updates.length;
     });
   }
@@ -251,7 +275,7 @@ export class MemoryStore {
         const current = await this.#read(db, note.id);
         if (!current || current.text !== note.text || current.revisedAt !== note.revisedAt || replacement?.text === current.text) continue;
         if (replacement) await assertEmbedding(db, replacement.embedding);
-        updates.push({ id: record(note.id), text: replacement?.text, embedding: replacement?.embedding.values });
+        updates.push({ id: record(note.id), scope: current.scope, text: replacement?.text, embedding: replacement?.embedding.values });
       }
       if (!updates.length) return 0;
       signal?.throwIfAborted();
@@ -262,6 +286,7 @@ export class MemoryStore {
           ELSE { UPDATE $id SET text = $change.text, consolidated = NONE, linkChecked = NONE, conflictChecked = NONE, ${field} = $change.embedding; };
         };
         COMMIT TRANSACTION;`, { updates });
+      for (const update of updates) this.#changed(update.scope);
       return updates.length;
     });
   }
@@ -285,6 +310,7 @@ export class MemoryStore {
     return this.#use(async (db) => {
       signal?.throwIfAborted();
       const [rows] = await db.query<[StoredMemory[]]>(`DELETE $id WHERE ${visible} RETURN BEFORE`, this.#bind({ id: record(id) }));
+      if (rows[0]) this.#changed(memory(rows[0]).scope);
       return rows.length > 0;
     });
   }
@@ -438,6 +464,60 @@ export class MemoryStore {
     return rows.map(memory);
   }
 
+  // Hold the normal database lock from the final comparison through commit.
+  // Approval and embedding generation happen outside this critical section.
+  async withSync<T>(target: SyncScope, run: (snapshot: SyncSnapshot,
+    save: (binding: SyncBinding, mutation?: SyncMutation, publish?: () => Promise<void>) => Promise<void>) => Promise<T>): Promise<T> {
+    return this.#use(async (db) => {
+      const project = target.scope === "project" ? this.#project : undefined;
+      const channel = target.scope === "global" ? "global" : project && await syncProject(db, target.cwd, project);
+      if (!channel) throw new SyncError("No unique network project. Check your Git origin and project marker.");
+      let bindings: SyncBinding[] = [];
+      try {
+        const [rows] = await db.query<[(SyncBinding & { channel: string; project?: string })[]]>(`
+          SELECT key, local, base, channel, project FROM smart_sync WHERE channel = $channel OR project = $project ORDER BY key`, { channel, project });
+        if (rows.some((row) => row.channel !== channel || row.project !== project)) throw new SyncError("Conflicting sync mapping. Use the original project and Git origin.");
+        bindings = rows.map(({ key, local, base }) => ({ key, local, base }));
+      } catch (error) {
+        if (!(error instanceof NotFoundError) || error.tableName !== "smart_sync") throw error;
+      }
+      const [rows] = await db.query<[StoredMemory[]]>(`SELECT ${projection} FROM memory WHERE project = $project ORDER BY id`, { project });
+      const notes = rows.map(memory);
+      return run({ channel, notes, bindings }, async ({ key, local, base }, mutation, publish) => {
+        let write = "";
+        if (mutation !== undefined) {
+          const exists = notes.some((note) => note.id === local);
+          if (mutation) {
+            await assertEmbedding(db, mutation.embedding);
+            const field = await activeField(db);
+            write = exists ? `UPDATE $id SET consolidated = NONE, linkChecked = NONE, conflictChecked = NONE,
+              revisedAt = time::millis(), text = $text, kind = $kind, ${field} = $embedding WHERE project = $project;`
+              : `CREATE $id SET text = $text, kind = $kind, project = $project, ${field} = $embedding;`;
+          } else if (exists) write = "DELETE $id WHERE project = $project;";
+        }
+        const binding = new RecordId("smart_sync", `${channel}-${key}`);
+        const params = { binding, channel, project, key, local, base };
+        const checkpoint = `DELETE smart_sync WHERE channel = $channel AND local = $local AND base = NULL AND key != $key;
+          UPSERT $binding SET channel = $channel, project = $project, key = $key, local = $local, base = $base;`;
+        if (publish) {
+          // Reserve new associations before the atomic link, including the first
+          // resolution of a duplicate. A crash after linking must not lose a deletion.
+          const reserve = notes.some((note) => note.id === local) && !bindings.some((row) => row.key === key && row.local === local);
+          if (reserve) await db.query(`BEGIN TRANSACTION; ${syncTable} ${checkpoint} COMMIT TRANSACTION;`, { ...params, base: null });
+          try { await publish(); }
+          catch (error) {
+            if (reserve) await db.query("DELETE $binding WHERE base = NULL", { binding });
+            throw error;
+          }
+        }
+        await db.query(`BEGIN TRANSACTION; ${syncTable} ${write} ${checkpoint} COMMIT TRANSACTION;`, {
+          id: record(local), ...params,
+          text: mutation?.text, kind: mutation?.kind, embedding: mutation?.embedding.values,
+        });
+      });
+    });
+  }
+
   async markConsolidated(note: Memory, checked: boolean, signal?: AbortSignal): Promise<void> {
     await this.#markChecked(note, "consolidated", checked, signal);
   }
@@ -509,6 +589,7 @@ export class MemoryStore {
         };
         COMMIT TRANSACTION;`, { keep, discard, text, weight, consolidated: check === "consolidation",
         conflictChecked: check === "conflict", embedding: embedding.values, edges: [...redirected.values()] });
+      if (removed.length || text !== survivor.text) this.#changed(survivor.scope);
       return true;
     });
   }

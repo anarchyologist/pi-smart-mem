@@ -3,6 +3,7 @@ const prefix = "psm-";
 export const commands = {
   setup: `${prefix}setup`,
   settings: `${prefix}settings`,
+  sync: `${prefix}sync`,
   migrateHermes: `${prefix}migrate-hermes`,
   inject: `${prefix}inject`,
   link: `${prefix}link`,

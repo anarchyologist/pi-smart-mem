@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,9 +23,10 @@ import { prompts, SettingsFile } from "../src/settings.ts";
 
 const hermesNames = ["memory_add", "memory_replace", "memory_remove", "session_search", "memory_search"];
 
-async function fixture(t, { child = false, setup = false, empty = false, hermes = false, mode = "rpc", setWidget = () => {}, select, custom, confirm = false, fauxModels, beforeBind, nativeWorker = false } = {}) {
-  const cwd = await mkdtemp(join(tmpdir(), "smart-mem-pi-"));
-  const agentDir = join(cwd, "agent");
+async function fixture(t, { child = false, setup = false, empty = false, hermes = false, mode = "rpc", setWidget = () => {}, select, custom, confirm = false, fauxModels, beforeBind, nativeWorker = false, separateProfile = false } = {}) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "smart-mem-pi-")));
+  const cwd = separateProfile ? await mkdtemp(join(root, "project-")) : root;
+  const agentDir = join(root, "agent");
   const directory = join(agentDir, "pi-smart-mem");
   const alerts = [];
   const errors = [];
@@ -40,7 +42,7 @@ async function fixture(t, { child = false, setup = false, empty = false, hermes 
       // The exit entry is visible before its writer releases the log lock.
       await withFileLock(`${logPath}.lock`, async () => {});
     }
-    await rm(cwd, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true });
   });
   const previousAgent = process.env.PI_CODING_AGENT_DIR;
   const previousChild = process.env.PI_SUBAGENT_CHILD;
@@ -96,10 +98,95 @@ async function fixture(t, { child = false, setup = false, empty = false, hermes 
     custom,
     confirm: async (title, message) => { dialogs.push(title); return typeof confirm === "function" ? confirm(title, message) : confirm; },
   };
-  await beforeBind?.(cwd);
+  await beforeBind?.(cwd, directory);
   await session.bindExtensions({ mode, uiContext: ui, onError: (error) => errors.push(error) });
   return { session, note, archive, faux, alerts, errors, sessionManager, store, directory, dialogs, cwd };
 }
+
+test("unpaired Pi keeps memories local and creates no pairing state", async (t) => {
+  const { session, directory, alerts, errors, faux } = await fixture(t);
+  await session.prompt("/psm-sync now");
+  assert.match(alerts.at(-1)[0], /local only/);
+  await assert.rejects(stat(join(directory, "pair")), { code: "ENOENT" });
+  assert.equal(faux.state.callCount, 0);
+  assert.deepEqual(errors, []);
+});
+
+for (const scenario of ["normal", "overlap", "compact", "partial"]) test(`paired RPC lifecycle: ${scenario}`, {
+  timeout: 45_000, skip: !["linux", "darwin"].includes(process.platform),
+}, async (t) => {
+  let root, repo;
+  const git = (...args) => execFileSync("git", args, {encoding: "utf8", env: {
+    PATH: "/usr/bin:/bin", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+  }});
+  const {session, faux, directory, errors} = await fixture(t, {empty:true, separateProfile: true, beforeBind:async (cwd, dir) => {
+    root = join(dir, 'pair');
+    repo = join(dir, 'history.git');
+    git('init','-q','--bare','--template=',repo);
+    git('init','-q','--template=',cwd); git('-C',cwd,'remote','add','origin','git@example.test:org/one.git');
+    const db = join(dir,'db'); const project = await resolveProject(cwd,db);
+    const store = new MemoryStore(project,db);
+    const channel = await store.withSync({scope:'project',cwd},async s=>s.channel);
+    const config = {version: 1, private: true, remote: repo, projects: {[project]: channel}, autoShare: true};
+    await writeFile(join(dir, "pairing.json"), JSON.stringify(config), {mode: 0o600});
+    await new SettingsFile(dir).update({initialMessages:100,periodicTurns:100, autoLink:false});
+  }});
+  await waitFor(async () => {
+    const names = await readdir(root).catch(error => { if (error.code !== "ENOENT") throw error; return []; });
+    return names.some(name => name.startsWith("checked-"));
+  }, "startup warm marker");
+  const worker = await pausedEmbeddingWorker(directory);
+  try {
+    worker.resume();
+    const add = fauxAssistantMessage(fauxToolCall('psm_memory_add',{scope:'project',kind:'note',text:'Pair lifecycle sample'}));
+    const done = () => fauxAssistantMessage('Done');
+    const held = Promise.withResolvers();
+    if (scenario === 'compact' || scenario === 'partial') {
+      const marker = join(root,(await readdir(root)).find(n=>n.startsWith('checked-') && n !== 'checked-global'));
+      const before = (await stat(marker)).mtimeMs;
+      faux.setResponses(Array.from({ length: 6 }, done));
+      for (let i=0;i<6;i++) await session.prompt('User text '+i);
+      const dispatch = ctx => /Before this context boundary/.test(getCurrentSystemPrompt(ctx.messages)) ? held.promise : fauxAssistantMessage('Fixture summary of earlier conversation');
+      faux.appendResponses([dispatch,dispatch,scenario === 'partial' ? fauxAssistantMessage('',{stopReason:'error',errorMessage:'review interrupted'}) : done()]);
+      await session.compact();
+      held.resolve(add);
+      await waitForReviews(session.sessionManager,1);
+      assert.equal(rows(session.sessionManager)[0].saved,1);
+      if (scenario === 'partial') {
+        assert.match(rows(session.sessionManager)[0].error,/review interrupted/);
+        await waitFor(async () => (await stat(marker)).mtimeMs > before,'check after partial review');
+        await withFileLock(join(root,'exchange.lock'),async()=>{});
+        await delay(250);
+        assert.deepEqual(await readdir(join(repo,'refs','heads')),[]);
+        assert.equal((await readdir(root)).some(name => name.startsWith("originals-")), false);
+        assert.deepEqual(errors,[]);
+        return;
+      }
+    } else if (scenario === 'overlap') {
+      const started = Promise.withResolvers(), next = Promise.withResolvers(), running = Promise.withResolvers();
+      faux.setResponses([add,done(),()=>{started.resolve();return held.promise},()=>{running.resolve();return next.promise}]);
+      await session.prompt('Remember this: Pair lifecycle sample');
+      await started.promise;
+      const followup = session.prompt('Run a task');
+      await running.promise;
+      held.resolve(done());
+      await waitForReviews(session.sessionManager,1);
+      await delay(200);
+      const abort = session.abort();
+      next.resolve(done());
+      await Promise.all([abort,followup]);
+    } else {
+      faux.setResponses([add,done()]);
+      await session.prompt('Run the fixture');
+    }
+    await waitFor(async () => (await readdir(join(repo,'refs','heads'))).includes('psm-sync'),'published after settle');
+    // A Git ref becomes visible before the final inspection and local count refresh.
+    await withFileLock(join(root,'exchange.lock'),async()=>{});
+    await delay(250);
+    assert.equal(git('--git-dir',repo,'ls-tree','--name-only','psm-sync').trim().split('\n').length,1);
+    assert.deepEqual(errors,[]);
+  } finally {await worker.close()}
+});
 
 async function pausedEmbeddingWorker(directory) {
   const workerDirectory = join(directory, "embedding-worker");
@@ -162,7 +249,7 @@ const waitForReviews = (manager, count) => waitFor(() => rows(manager).length >=
 test("unconfigured startup warns without opening the picker; setup command asks before creating storage", async (t) => {
   const { session, dialogs, directory, alerts, errors, faux } = await fixture(t, { setup: true, nativeWorker: true });
   assert.deepEqual(session.extensionRunner.getRegisteredCommands().map(({ name }) => name).sort(), [
-    "psm-cleanup-conflicts", "psm-consolidate", "psm-inject", "psm-link", "psm-migrate-hermes", "psm-pin", "psm-reclassify", "psm-settings", "psm-setup",
+    "psm-cleanup-conflicts", "psm-consolidate", "psm-inject", "psm-link", "psm-migrate-hermes", "psm-pin", "psm-reclassify", "psm-settings", "psm-setup", "psm-sync",
   ]);
   assert.deepEqual(dialogs, []);
   assert.ok(alerts.some(([message, level]) => level === "warning" && message.includes("/psm-setup")));

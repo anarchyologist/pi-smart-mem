@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { convertToLlm, getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -17,13 +18,16 @@ import { commands } from "./src/commands.ts";
 import { checkFileLockBackend } from "./src/file-lock.ts";
 import { JobQueue } from "./src/job-queue.ts";
 import { MemoryPanel, memoryPanelShortcut, type Activity, type Level } from "./src/memory-panel.ts";
-import { MemoryStore, type Scope } from "./src/memory-store.ts";
+import { MemoryStore, SyncError, type Scope } from "./src/memory-store.ts";
 import { lookupNames, memoryTools, operation, registerTools, sessionSearchTool, toolNames } from "./src/memory-tools.ts";
 import { resolveProject } from "./src/project.ts";
 import { detectTrigger, injectionText, newReport, reviewTask, reviewTitle, runModel, type ModelContext, type RunReport, type Trigger, type UserTrigger } from "./src/review.ts";
 import { reviewEvidence } from "./src/review-evidence.ts";
 import { chooseEmbeddingModel, enableWindowsGpu, openSettings, prompt, SettingsFile, type Settings } from "./src/settings.ts";
 import { SharedEmbeddings } from "./src/shared-embeddings.ts";
+import { cycle, pairedCommand } from "./src/paired.ts";
+import { ledger, originalBatch } from "./src/originals.ts";
+import { pairing } from "./src/pairing.ts";
 
 const injectedType = "smart-mem-injection";
 const initialType = "smart-mem-initial";
@@ -202,9 +206,32 @@ export default function smartMemory(pi: ExtensionAPI): void {
     }, signal);
   }
   const sessionSearch = sessionSearchTool(getArchive, () => activeContext?.sessionManager.getSessionFile());
-  const tools = [...memoryTools(getStore, getArchive, embed), sessionSearch];
-  const reviewTools = tools.filter(({ name }) => name !== toolNames.skillSave && name !== toolNames.skillRemove);
+  async function enabledLedger(id: string) {
+    if (!main || !activeContext || store.project !== id) return;
+    const peer = await pairing(directory);
+    if (!peer?.autoShare || !peer.projects.has(id)) return;
+    const channel = await store.withSync({ scope: "project", cwd: activeContext.cwd }, async s => s.channel);
+    if (peer.projects.get(id) === channel) return ledger(peer.root, id, channel);
+  }
+  const turn = originalBatch(enabledLedger);
+  const toolsFor = (batch: typeof turn) => [...memoryTools(getStore, getArchive, embed, batch.add), sessionSearch];
+  const tools = toolsFor(turn);
+  const reviewable = (tool: typeof tools[number]) => tool.name !== toolNames.skillSave && tool.name !== toolNames.skillRemove;
+  const reviewTools = tools.filter(reviewable);
   registerTools(pi, main ? tools : reviewTools);
+  // Manual /compact also makes Pi non-idle, but has no foreground turn to settle.
+  let inTurn = false;
+  let deferredCheck = false;
+  let failedTurn = false;
+  pi.on("agent_start", () => { inTurn = true; failedTurn = false; });
+  pi.on("agent_end", event => {
+    const last = event.messages.at(-1);
+    failedTurn = last?.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted");
+  });
+  pi.on("agent_settled", async event => {
+    await turn.finish(event.aborted || failedTurn);
+    inTurn = false;
+  });
 
   async function bindProject(ctx: ExtensionContext) {
     try { project = await resolveProject(ctx.cwd, dbPath); }
@@ -351,7 +378,11 @@ export default function smartMemory(pi: ExtensionAPI): void {
       try {
         const row = await review(modelContext, settings, trigger, messages, evidence, request, signal);
         if (lifetime.aborted) return;
-        if (row.saved) await refreshCounts(ctx);
+        if (row.saved) {
+          // A later model error doesn't undo saves. Only batch.finish grants eligibility.
+          checkPeer(ctx, true);
+          await refreshCounts(ctx);
+        }
         if (lifetime.aborted) return;
         pi.appendEntry(reviewTitle, row);
         activity?.finish(`Memory review · ${row.status}`, row.error || row.calls.some(({ isError }) => isError) ? "error" : "info", reviewDetails(row));
@@ -365,9 +396,11 @@ export default function smartMemory(pi: ExtensionAPI): void {
   async function review(ctx: ModelContext, settings: Settings, trigger: Trigger, messages: Message[], evidence: ReturnType<typeof reviewEvidence> | undefined, request: string | undefined, signal: AbortSignal): Promise<ReviewRow> {
     const report = newReport();
     void log.write("review.start", { trigger, model: settings.reviewModel?.id ?? ctx.model?.id });
+    // A background review may overlap a new foreground turn.
+    const batch = originalBatch(enabledLedger);
     const loop = async () => {
       signal.throwIfAborted();
-      const available = reviewTools.filter(({ name }) => settings.reviewTools.includes(name));
+      const available = toolsFor(batch).filter(tool => reviewable(tool) && settings.reviewTools.includes(tool.name));
       if (evidence) {
         const target = getStore();
         available.push(operation(toolNames.reinforceMemory,
@@ -393,7 +426,8 @@ export default function smartMemory(pi: ExtensionAPI): void {
     try { await Promise.race([loop(), abort]); }
     catch (error) { report.error = String(error); }
     finally { signal.removeEventListener("abort", onAbort); }
-    const failed = report.error || report.calls.some(({ isError }) => isError);
+    const failed = !!report.error || report.calls.some(({ isError }) => isError);
+    await batch.finish(signal.aborted || failed);
     const status = report.saved ? `Saved · ${report.saved}${failed ? " (with errors)" : ""}` : failed ? "Failed" : "Skipped";
     const row = { ...report, calls: [...report.calls], trigger, status };
     void log.write("review.finish", { trigger, status, saved: report.saved, calls: report.calls.length, error: report.error }, failed ? "error" : "info");
@@ -411,6 +445,40 @@ export default function smartMemory(pi: ExtensionAPI): void {
     await archive.index(path, [header, ...entries.slice(indexed, end)]);
     void log.write("transcript.index", { entries: end - indexed });
     indexed = end;
+  }
+
+  const seenNotices = new Map<string, string>();
+  let queuedCheck: { store: MemoryStore; expedite: boolean } | undefined;
+  function checkPeer(ctx: ExtensionContext, expedite = false) {
+    if (!main || !activePreset || !ctx.hasUI || (ctx.mode !== "tui" && ctx.mode !== "rpc")) return;
+    if (!existsSync(join(directory, "pairing.json"))) return;
+    if (queuedCheck?.store === store) {
+      queuedCheck.expedite ||= expedite;
+      return;
+    }
+    const current = store;
+    const request = queuedCheck = { store: current, expedite };
+    void jobs.enqueue({ title: "Checking shared notes", run: async (signal) => {
+      if (queuedCheck === request) queuedCheck = undefined;
+      try {
+        const peer = await pairing(directory);
+        if (!peer || signal.aborted) return;
+        // Keep ordinary receives eligible, but don't consume a new turn's write hints.
+        if (request.expedite && inTurn) deferredCheck = true;
+        const afterTurn = request.expedite && !inTurn;
+        const common = { store: current, afterTurn, embed: (text: string) => embed(text, false, signal) };
+        const lines = await cycle(peer, [
+          { ...common, target: { scope: "global" } },
+          { ...common, target: { scope: "project", cwd: ctx.cwd } },
+        ], signal, true, seenNotices);
+        if (lines.length && !signal.aborted) {
+          ctx.ui.notify(`Smart Mem · ${lines.join(" · ")}\nReview in terminal Pi: /psm-sync or /psm-sync global`, "info");
+        }
+        if (!signal.aborted && (lines.length || peer.autoShare)) await refreshCounts(ctx);
+      } catch {
+        if (!signal.aborted) ctx.ui.notify("Smart Mem sync pending. Retry with /psm-sync now in the project or /psm-sync now global.", "warning");
+      }
+    } });
   }
 
   pi.on("session_start", async (_event, ctx) => {
@@ -431,6 +499,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
       await bindProject(ctx);
       await refreshCounts(ctx);
     }
+    checkPeer(ctx);
     void log.write("session.start", { mode: ctx.mode, configured: !!activePreset, model: activePreset?.model, project });
     initial = ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === initialType);
     if (!activePreset && main && ctx.hasUI) notify(ctx, `Smart Mem is not set up. Run /${commands.setup} to set it up.`, "warning");
@@ -615,6 +684,10 @@ export default function smartMemory(pi: ExtensionAPI): void {
       }
       if (settings.autoLink) queueAutoLink(ctx, settings);
     } catch (error) { reportError(ctx, error); }
+    finally {
+      if (!event.aborted || deferredCheck) checkPeer(ctx, true);
+      deferredCheck = false;
+    }
   });
 
   function maintenanceModelContext({ model, modelRegistry, thinkingLevel }: ExtensionContext): ModelContext {
@@ -644,6 +717,29 @@ export default function smartMemory(pi: ExtensionAPI): void {
         if (!ctx.hasUI) throw new Error("Smart Mem setup requires interactive Pi");
         await setup(ctx);
       } catch (error) { reportError(ctx, error); }
+    },
+  });
+  registerCommand(commands.sync, {
+    description: "Private Git pairing [identity|status|now|review|private] [global] · review shared changes or browse private memories in terminal Pi",
+    handler: async (args, ctx) => {
+      await ctx.waitForIdle();
+      if (!ctx.hasUI) return reportError(ctx, new Error("Smart Mem sync requires interactive Pi"));
+      if (!activePreset) return ctx.ui.notify(`Set up Smart Mem with /${commands.setup} first.`, "error");
+      try {
+        if (args.trim() === "identity") {
+          if (ctx.mode !== "tui") return ctx.ui.notify("View pairing identity in terminal Pi.", "info");
+          const channel = await getStore().withSync({ scope: "project", cwd: ctx.cwd }, async s => s.channel);
+          await ctx.ui.select(`Local project → Git channel for pairing.json\n${JSON.stringify(project)}: ${JSON.stringify(channel)}`, ["Close"]);
+          return;
+        }
+        const peer = await pairing(directory);
+        if (!peer) return ctx.ui.notify("Smart Mem is local only. See Private Git pairing in the README.", "info");
+        await pairedCommand(peer, args, ctx, getStore(), embed);
+        await refreshCounts(ctx);
+      } catch (error) {
+        // Never forward untrusted file contents, Git URLs or database errors to diagnostics.
+        ctx.ui.notify(error instanceof SyncError ? error.message : "Sync stopped. Check Git connectivity, project mapping and private history before retrying.", "error");
+      }
     },
   });
   registerCommand(commands.settings, {
@@ -828,6 +924,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
       await runManualJob(ctx, ctx.mode === "tui" ? "background" : "queued-response", () => {
         const { kind, title, scopes, summary, run, refresh } = prepare(args, ctx);
         return { kind, title, run, complete: async (outcome, signal, activity) => {
+          if (outcome.changes && kind !== "link") checkPeer(ctx, true);
           const result = summary(outcome.changes) + skipSummary(outcome.skipped);
           if (activity) {
             if (refresh && outcome.changes) await refreshCounts(ctx);

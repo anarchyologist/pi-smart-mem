@@ -3,7 +3,7 @@ import type { JsonObject, Tool } from "@earendil-works/pi-ai";
 import { Container, Text, truncateToWidth } from "@earendil-works/pi-tui";
 import { Type, type Static, type TSchema } from "typebox";
 import { contentText, transcriptRoles, type Archive } from "./archive.ts";
-import { memoryKinds, type Embedding, type MemoryStore } from "./memory-store.ts";
+import { memoryKinds, type Embedding, type Memory, type MemoryStore } from "./memory-store.ts";
 
 const text = Type.String({ minLength: 1 });
 const id = Type.String({ minLength: 1 });
@@ -52,7 +52,8 @@ export function sessionSearchTool(getArchive: () => Archive, sessionFile: () => 
   }), async ({ query, project, role }) => ({ value: await getArchive().searchTranscripts(query, { exclude: sessionFile(), project, role }) }));
 }
 
-export function memoryTools(getStore: () => MemoryStore, getArchive: () => Archive, embed: (text: string, query: boolean, signal?: AbortSignal) => Promise<Embedding>): Operation[] {
+export function memoryTools(getStore: () => MemoryStore, getArchive: () => Archive, embed: (text: string, query: boolean, signal?: AbortSignal) => Promise<Embedding>,
+  onAdd?: (note: Memory) => Promise<void>): Operation[] {
   const output = async <T>(task: Promise<T>): Promise<Outcome> => ({ value: await task });
   return [
     operation(toolNames.memorySearch, "Find saved memories by keyword and meaning.", Type.Object({ query: text, limit, scope: Type.Optional(scope), kind: Type.Optional(memoryKind) }), async (args, signal) => {
@@ -63,6 +64,7 @@ export function memoryTools(getStore: () => MemoryStore, getArchive: () => Archi
     operation(toolNames.memoryRead, "Read one saved memory by ID.", Type.Object({ id }), ({ id }) => output(getStore().read(id))),
     operation(toolNames.memoryAdd, "Save a durable memory. Choose its kind using the memory classification guidance.", Type.Object({ scope, kind: memoryKind, text }), async (args, signal) => {
       const value = await getStore().add(args, await embed(args.text, false, signal), signal);
+      if (value.project) await onAdd?.(value);
       return { value, saved: true };
     }),
     operation(toolNames.memoryReplace, "Replace the text of a saved memory without changing its scope or links.", Type.Object({ id, text }), async (args, signal) => {

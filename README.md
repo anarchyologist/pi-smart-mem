@@ -230,6 +230,46 @@ Search covers indexed conversations across projects by default and leaves out th
 
 Smart Mem indexes new conversations during normal use. To include older Pi chats, open `/psm-settings` → **Transcript index** → **Backfill Pi sessions**. You can also clear the search index from that menu without deleting the original transcripts.
 
+## Private Git pairing (optional)
+
+Smart Mem stays local unless you configure pairing. Pairing lets two trusted Pi profiles exchange selected memories without copying a database or syncing session files. **Pairing alone does not turn on automatic sharing or receipt.**
+
+Use a new, dedicated **private** bare Git repository that only you control. Anyone who can read it can read the notes. Anyone who can push can propose notes that Pi may recall as instructions. **Text stays in Git history, even after deletion.** Smart Mem doesn't encrypt it or verify repository visibility. Never share credentials, transcripts or customer data. Filters catch some common mistakes, not arbitrary sensitive prose. Leave automatic sharing off if you need to inspect every note.
+
+### Set up each device
+
+1. On Linux or macOS, finish `/psm-setup`. Pairing uses system Git and OpenSSH. On a trusted machine, create an empty repository with `umask 077` and `git init --bare --template= --object-format=sha1 /absolute/path/notes.git`. Use its canonical absolute path locally. For another device use `ssh://user@host/absolute/path/notes.git` with a verified host key and noninteractive key authentication. SSH uses the default port and ignores SSH config files. The server must allow shell access to Git; hosted Git-only accounts generally won't work.
+2. In terminal Pi, open the project on **each** device and run `/psm-sync identity`. Check that the Git channel matches across devices. The local project ID can differ. This needs one unambiguous network `origin`; a folder name or project marker isn't enough. Only enroll trusted checkouts. Matching origin strings do not authenticate a checkout.
+3. In the Pi profile's `pi-smart-mem/` directory, create a private `pairing.json` (owner only, mode `0600`). Keep it outside Git checkouts on a real, non-symlinked path. Use the local ID and channel shown on that device in place of the placeholders:
+
+   ```json
+   {
+     "version": 1,
+     "private": true,
+     "remote": "ssh://user@host/absolute/path/notes.git",
+     "projects": { "<local project ID>": "<Git channel>" },
+     "global": false,
+     "autoShare": false
+   }
+   ```
+
+4. Enroll the same set of channels on both sides. Set `global` to `true` on both to also review global memories, or use `"projects": {}` with global enabled for global only. Restart Pi and run `/psm-sync now` in a paired project. For global scope append ` global` to any command below.
+
+| Command | What it does |
+| --- | --- |
+| `/psm-sync status` | Show local counts without exchanging data. |
+| `/psm-sync private` | Browse optional first shares, including older notes. Confirm one exact version at a time. |
+| `/psm-sync now` | Exchange now, even during backoff. The repository carries all enrolled channels; uploads already approved in another scope can also retry. Only the selected scope is processed locally. |
+| `/psm-sync` or `/psm-sync review` | Review shared changes in terminal Pi. Skip leaves that version pending. Decline dismisses just that version. Esc exits without undoing completed decisions. `␠` marks a space at a line break. |
+
+### What happens automatically
+
+On session start and turn completion, interactive Pi and RPC sessions check the private repository for changes. There's no background timer. Ordinary checks are spaced two minutes apart. Settled writes request an earlier check, but an offline exchange backs off for two minutes. Alerts show counts, not note text or suggestions to start sharing private memories.
+
+Set `autoShare` to `true` on a device to let it send new, unchanged routine project notes and preferences from successful `memory_add` calls after a completed turn or review. This also lets it receive eligible original project notes from the repository, including ones already shared. It doesn't enroll old local notes. Global memories, guidelines, flagged changes, edits, deletions and conflicts require individual review. Some text is blocked entirely. Imported notes get local embeddings; the repository contains note text, kind and revision metadata, not the database, embeddings, links, skills, pins or session index.
+
+To pause, close Pi and move `pairing.json` out of the profile on each device. Disabling `autoShare` stops new automatic decisions, not previously approved uploads. The destination is pinned and history is additive on the `psm-sync` branch. Changing the endpoint, rewriting history or removing a channel that's already in the repository can stop exchange. Restore the original configuration and history rather than deleting the cache. Pausing does not erase any copies.
+
 ## Storage and logs
 
 Smart Mem keeps its files in `~/.pi/agent/pi-smart-mem/` by default. If you set `PI_CODING_AGENT_DIR`, look for `pi-smart-mem/` inside that directory instead.
@@ -239,6 +279,7 @@ Smart Mem keeps its files in `~/.pi/agent/pi-smart-mem/` by default. If you set 
 | `db/` | Embedded SurrealDB database: memories, graph links, pins, skills, and the searchable transcript index. Original Pi transcripts stay in Pi's `sessions/` directory. |
 | `models/` | Downloaded embedding models used for local inference. |
 | `settings.json` | Smart Mem settings, including your prompt overrides. |
+| `pairing.json`, `pair/` (optional) | Private Git destination and channel settings, local revision cache, approvals and sync state. Keep both private. |
 | `smart-mem.log` | Activity, review outcomes, and errors. |
 
 If you're tuning a prompt, turn on `/psm-settings` → **Debug logging** and run the relevant maintenance command again. For manual linking, consolidation, reclassification, and conflict cleanup, the log shows what the model evaluated and how it responded. Read it yourself or ask Pi to assess whether the decisions match what you intended. Debug logs can contain memory text and standing instructions, so review them before sharing.
