@@ -108,7 +108,8 @@ function inboxAction(change: Change) {
 
 async function reviewIndividual(ctx: ExtensionContext, scope: string, change: Change, shared: (id: string) => boolean): Promise<InboxDecision | undefined> {
   const title = `${scope} · ${inboxAction(change)}`;
-  const lines = [change.local || change.localId ? `This device: ${describe(change.local)}` : "No match on this device."];
+  const unmatched = change.action === "Conflict" ? "No unique local match." : "No match on this device.";
+  const lines = [change.local || change.localId ? `This device: ${describe(change.local)}` : unmatched];
   const queued = change.heads.some(id => !shared(id));
   if (!change.files.length) lines.push("No shared version in the last sync.");
   change.files.forEach((note, i) => {

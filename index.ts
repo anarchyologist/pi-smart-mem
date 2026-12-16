@@ -628,6 +628,8 @@ export default function smartMemory(pi: ExtensionAPI): void {
   });
 
   pi.on("turn_end", async (event, ctx) => {
+    // A queued follow-up can finish a truncated response's run with a normal stop.
+    if (event.message.role === "assistant" && event.message.stopReason === "length") await turn.finish(true);
     if (!activePreset) return;
     turns++;
     if (event.message.role === "assistant") calls += event.message.content.filter((part) => part.type === "toolCall").length;

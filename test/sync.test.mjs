@@ -68,6 +68,20 @@ test("an approved preview cannot outlive an unambiguous project identity", async
   await assert.rejects(local.preview(), /unique network project/);
 });
 
+test("Git URL rewrites must preserve the same network project", async (t) => {
+  const { device } = await fixture(t);
+  const a = await device("https://example.test/team/one.git");
+  const { channel } = await a.preview();
+  await git(a.cwd, "config", "url.git@example.test:.insteadOf", "https://example.test/");
+  assert.equal((await a.preview()).channel, channel);
+  for (const prefix of ["git@other.test:team/", "git@example.test:other/", "person@example.test:team/"]) {
+    const rule = `url.${prefix}.insteadOf`;
+    await git(a.cwd, "config", rule, "https://example.test/team/");
+    await assert.rejects(a.preview(), /unique network project/);
+    await git(a.cwd, "config", "--unset", rule);
+  }
+});
+
 test("a linked worktree must also have one matching effective origin", async (t) => {
   const { root, device, folder } = await fixture(t);
   const a = await device("https://example.test/team/one.git");

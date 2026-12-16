@@ -474,6 +474,7 @@ test('ambiguous duplicates are reviewable without an unsafe approval option', as
   await a.accept((await a.inspect()).changes[0]);
   assert.match((await b.sync(true)).join(), /1 shared change needs/);
   const { screens } = await terminal(b, 'review', [1]);
+  assert.match(screens[0], /No unique local match/);
   assert.match(screens[0], /Blocked: check for duplicates/);
   assert.doesNotMatch(screens[0], /Record match|Add local memory/);
   assert.match((await b.sync()).join(), /1 declined/);

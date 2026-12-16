@@ -78,6 +78,14 @@ async function createMarker(path: string, id: string): Promise<void> {
   } finally { await rm(temp, { force: true }); }
 }
 
+function networkOrigin(origin: string) {
+  // Only the conventional Git service account is portable across SSH and HTTPS.
+  const network = /^(?:https?|git):\/\/[^/]+\/[^/]/i.test(origin)
+    || /^ssh:\/\/git@[^/]+\/[^/]/.test(origin)
+    || /^git@(?:\[[^\]]+\]|[\w.-]+):[^/:\\]/.test(origin);
+  return network && !/[\\\s?#]|(?:^|[/:])(?:\.{1,2}|~[^/]*)(?:\/|$)/.test(origin);
+}
+
 // Unlike resolveProject, a sync preview must never register a new mapping.
 // Recheck both identities under the store lock, including on apply.
 export async function syncProject(db: Surreal, cwd: string, project: string) {
@@ -91,20 +99,18 @@ export async function syncProject(db: Surreal, cwd: string, project: string) {
   });
   // A marker created for a previously known origin can be unregistered.
   if ((registered ?? marker) !== project) return;
-  if (origin) {
+  if (origin && networkOrigin(origin)) {
+    const key = originKey(origin, root);
+    if (remotes.length !== 1 || remotes[0].id !== key) return;
     // A linked worktree may override or add to the main checkout's config.
     for (const dir of new Set([root, cwd])) {
       const { stdout } = await git(dir, "config", "--null", "--get-all", "remote.origin.url");
       if (stdout !== `${origin}\0`) return;
-      if ((await git(dir, "remote", "get-url", "--all", "origin")).stdout !== `${origin}\n`) return;
+      // insteadOf can switch HTTPS to SSH without changing the repository.
+      const result = await git(dir, "remote", "get-url", "--all", "origin");
+      const effective = result.stdout.replace(/\r?\n$/, "");
+      if (!networkOrigin(effective) || originKey(effective, root) !== key) return;
     }
-    const key = originKey(origin, root);
-    if (remotes.length !== 1 || remotes[0].id !== key) return;
-    // Only the conventional Git service account is portable across SSH and HTTPS.
-    const network = /^(?:https?|git):\/\/[^/]+\/[^/]/i.test(origin)
-      || /^ssh:\/\/git@[^/]+\/[^/]/.test(origin)
-      || /^git@(?:\[[^\]]+\]|[\w.-]+):[^/:\\]/.test(origin);
-    if (!network || /[\\\s?#]|(?:^|[/:])(?:\.{1,2}|~[^/]*)(?:\/|$)/.test(origin)) return;
     return key;
   }
 }
