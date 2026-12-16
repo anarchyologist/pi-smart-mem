@@ -111,7 +111,8 @@ async function stageTip(git: Git, tip: string, staging: string, channels: Readon
     const revision = revisionName.exec(name);
     const size = Number(count);
     total += size;
-    if (!revision || !channels.has(revision[1]) || entries.has(name) || size > maxBytes || total > maxTreeBytes) throw invalid();
+    if (!revision || entries.has(name) || size > maxBytes || total > maxTreeBytes) throw invalid();
+    if (!channels.has(revision[1])) throw new SyncError("Pairing paused. The repository contains an unenrolled channel. Check the channel list in pairing.json on both devices.");
     entries.set(name, { object, size });
   }
   if (!entries.size) return { entries, total };

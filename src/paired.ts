@@ -25,7 +25,8 @@ const filename = (channel: string, digest: string) => `psm-${channel}-${digest}.
 // A later edit must not become a fresh addition on a machine that missed v1.
 export function category(channel: string, change: Change, trusted: Set<string>) {
   const choice = change.choices[0];
-  if (!choice) return "blocked";
+  // A shared conflict with no safe resolution can still be inspected or declined.
+  if (!choice) return change.action === "Conflict" ? "critical" : "blocked";
   const note = choice.note;
   if (change.choices.every(c => c.note && blockedText(c.note.text))) return "blocked";
   if (channel === "global" || !note || needsReview(note)) return "critical";
@@ -52,7 +53,7 @@ async function inspect(peer: Peer, run: Run, folder: Folder, trusted: Set<string
   for (const change of changes) {
     if (declined.has(fingerprint(channel, change))) { result.declined++; continue; }
     let kind: ReturnType<typeof category> = category(channel, change, trusted);
-    if ((kind === "receive" && !peer.autoShare) || (kind === "routine" && (!change.localId || !change.local || !initial?.has(originalId(change.localId, change.local))))) {
+    if ((kind === "receive" && !peer.autoShare) || (kind === "routine" && (!change.original || !change.localId || !change.local || !initial?.has(originalId(change.localId, change.local))))) {
       kind = "critical";
     }
     if (kind === "blocked") result.blocked++;
@@ -64,11 +65,18 @@ async function inspect(peer: Peer, run: Run, folder: Folder, trusted: Set<string
 }
 
 const lock = (peer: Peer) => join(peer.root, "exchange.lock");
-async function transfer(peer: Peer, automatic = false) {
+async function lastFailure(peer: Peer) {
+  return (await lstat(join(peer.root, "offline")).catch(missing))?.mtimeMs ?? 0;
+}
+function backingOff(failedAt: number) {
+  const age = Date.now() - failedAt;
+  return age >= 0 && age < 120_000;
+}
+async function transfer(peer: Peer) {
   await peer.recheck();
   const retry = join(peer.root, "offline");
   const trusted = await exchange(peer.root, peer.remote, peer.channels).catch(async error => {
-    if (automatic) await writeFile(retry, "", { mode: 0o600 });
+    await writeFile(retry, "", { mode: 0o600 });
     throw error;
   });
   await unlink(retry).catch(missing);
@@ -80,8 +88,8 @@ function summary(run: Run, list: List) {
   return `${scopeName(run.target)}: ${list.routine.length} routine · ${list.critical.length} need individual review · ${list.private.length} private (optional) · ${list.blocked} blocked/matched · ${list.declined} declined · ${list.receive.length} to receive · ${list.pending} awaiting upload`;
 }
 
-// Called with the exchange lock held. apply re-plans under the DB and folder
-// locks before authorizing that exact revision. No approval for a stale draft.
+// Called with the exchange lock held. apply re-plans under the DB lock
+// before authorizing that exact revision. No approval for a stale draft.
 async function publish(peer: Peer, run: Run, folder: Folder, channel: string, change: Change, index: number) {
   const choice = change.choices[index];
   if (!choice || (choice.note && blockedText(choice.note.text))) throw new SyncError("Blocked memory.");
@@ -107,7 +115,7 @@ export async function decide(peer: Peer, run: Run, channel: string, decision: In
     }
     const folder = await syncFolder(join(peer.root, "files"));
     await publish(peer, run, folder, channel, change, decision.index);
-    const queued = await transfer(peer).then(() => false, () => true);
+    const queued = backingOff(await lastFailure(peer)) || await transfer(peer).then(() => false, () => true);
     return { applied: 1, declined: 0, queued };
   });
 }
@@ -162,12 +170,11 @@ export async function cycle(peer: Peer, runs: Run[], signal: AbortSignal, automa
     }
     if (!eligible.length) return reports;
     signal.throwIfAborted();
-    const retry = join(peer.root, "offline");
-    const failedAt = (await lstat(retry).catch(missing))?.mtimeMs ?? 0;
-    if (automatic && Date.now() >= failedAt && Date.now() - failedAt < 120_000) return reports;
+    const failedAt = await lastFailure(peer);
+    if (automatic && backingOff(failedAt)) return reports;
     let trusted: Set<string>;
     if (eligible.some(item => item.due)) {
-      try { trusted = await transfer(peer, automatic); }
+      try { trusted = await transfer(peer); }
       catch (error) {
         if (automatic && failedAt) return reports;
         throw error;
@@ -186,7 +193,7 @@ export async function cycle(peer: Peer, runs: Run[], signal: AbortSignal, automa
       let list = await inspect(peer, run, folder, trusted);
       if (due && peer.autoShare && run.target.scope === "project" && list.routine.length) {
         await publishOriginals(peer, run, folder, list, signal);
-        trusted = await transfer(peer, automatic);
+        trusted = await transfer(peer);
         list = await inspect(peer, run, folder, trusted);
       }
       const batch = due ? list.receive.slice(0, 20) : [];

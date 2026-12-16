@@ -214,7 +214,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     if (peer.projects.get(id) === channel) return ledger(peer.root, id, channel);
   }
   const turn = originalBatch(enabledLedger);
-  const toolsFor = (batch: typeof turn) => [...memoryTools(getStore, getArchive, embed, batch.add), sessionSearch];
+  const toolsFor = (batch: typeof turn) => [...memoryTools(getStore, getArchive, embed, batch.prepare), sessionSearch];
   const tools = toolsFor(turn);
   const reviewable = (tool: typeof tools[number]) => tool.name !== toolNames.skillSave && tool.name !== toolNames.skillRemove;
   const reviewTools = tools.filter(reviewable);
@@ -222,14 +222,16 @@ export default function smartMemory(pi: ExtensionAPI): void {
   // Manual /compact also makes Pi non-idle, but has no foreground turn to settle.
   let inTurn = false;
   let deferredCheck = false;
-  let failedTurn = false;
-  pi.on("agent_start", () => { inTurn = true; failedTurn = false; });
-  pi.on("agent_end", event => {
-    const last = event.messages.at(-1);
-    failedTurn = last?.role === "assistant" && (last.stopReason === "error" || last.stopReason === "aborted");
+  let completed = false;
+  pi.on("agent_start", () => { inTurn = true; completed = false; });
+  pi.on("agent_end", async event => {
+    const last = [...event.messages].reverse().find(message => message.role === "assistant");
+    completed = last?.stopReason === "stop";
+    // Pi can run a queued follow-up before settlement. Never carry a draft into it.
+    if (!completed) await turn.finish(true);
   });
   pi.on("agent_settled", async event => {
-    await turn.finish(event.aborted || failedTurn);
+    await turn.finish(event.aborted || !completed);
     inTurn = false;
   });
 
@@ -448,6 +450,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
   }
 
   const seenNotices = new Map<string, string>();
+  let warnedPairing = false;
   let queuedCheck: { store: MemoryStore; expedite: boolean } | undefined;
   function checkPeer(ctx: ExtensionContext, expedite = false) {
     if (!main || !activePreset || !ctx.hasUI || (ctx.mode !== "tui" && ctx.mode !== "rpc")) return;
@@ -461,8 +464,14 @@ export default function smartMemory(pi: ExtensionAPI): void {
     void jobs.enqueue({ title: "Checking shared notes", run: async (signal) => {
       if (queuedCheck === request) queuedCheck = undefined;
       try {
-        const peer = await pairing(directory);
+        const peer = await pairing(directory).catch((error: unknown) => {
+          if (!signal.aborted && !warnedPairing) {
+            ctx.ui.notify(error instanceof SyncError ? error.message : "Check pairing.json.", "warning");
+            warnedPairing = true;
+          }
+        });
         if (!peer || signal.aborted) return;
+        warnedPairing = false;
         // Keep ordinary receives eligible, but don't consume a new turn's write hints.
         if (request.expedite && inTurn) deferredCheck = true;
         const afterTurn = request.expedite && !inTurn;
@@ -484,6 +493,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
   pi.on("session_start", async (_event, ctx) => {
     activeContext = ctx;
     activePreset = undefined;
+    warnedPairing = false;
     lockProblem = undefined;
     if (hasPanel(ctx)) panel.mount(ctx.ui, false);
     try { await checkFileLockBackend(); }

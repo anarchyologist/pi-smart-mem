@@ -127,7 +127,7 @@ posix("a disallowed channel prevents importing any files", async (t) => {
   const one = await a.revise("Allowed", { mark: true });
   const two = await a.revise("Outside scope", { channel: project, mark: true });
   await a.sync([...global, project]);
-  await assert.rejects(b.sync(), /history/i);
+  await assert.rejects(b.sync(), /unenrolled channel/);
   assert.deepEqual(await readdir(b.files), []);
   assert.deepEqual(await b.sync([...global, project]), new Set([one.name, two.name]));
 });

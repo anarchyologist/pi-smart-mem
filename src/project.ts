@@ -92,8 +92,12 @@ export async function syncProject(db: Surreal, cwd: string, project: string) {
   // A marker created for a previously known origin can be unregistered.
   if ((registered ?? marker) !== project) return;
   if (origin) {
-    const { stdout } = await git(root, "config", "--null", "--get-all", "remote.origin.url");
-    if (stdout !== `${origin}\0`) return;
+    // A linked worktree may override or add to the main checkout's config.
+    for (const dir of new Set([root, cwd])) {
+      const { stdout } = await git(dir, "config", "--null", "--get-all", "remote.origin.url");
+      if (stdout !== `${origin}\0`) return;
+      if ((await git(dir, "remote", "get-url", "--all", "origin")).stdout !== `${origin}\n`) return;
+    }
     const key = originKey(origin, root);
     if (remotes.length !== 1 || remotes[0].id !== key) return;
     // Only the conventional Git service account is portable across SSH and HTTPS.

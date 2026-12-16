@@ -5,7 +5,7 @@ import { history, initialKey, revisionId, shareable, withWriter, type Folder, ty
 type Choice = { label: string; note: Note | null; publish: boolean; mutate: boolean };
 export type Change = {
   key: string; localId?: string; local: Note | null; heads: string[]; files: (Note | null)[];
-  previous?: Note;
+  previous?: Note; original?: boolean;
   action: "Share" | "Export" | "Import" | "Link" | "Conflict"; choices: Choice[];
 };
 const same = (a: Note | null, b: Note | null) => a?.text === b?.text && a?.kind === b?.kind;
@@ -28,7 +28,7 @@ function decide(change: Omit<Change, "action" | "choices">, changedHere: boolean
     if (local && canExport) choices.push({ label: "Publish local version", note: local, publish: true, mutate: false });
     if (!duplicate) {
       for (const [i, value] of files.entries()) choices.push({
-        label: `Use file ${i + 1}${heads.length > 1 ? " and publish resolution" : " locally"}`,
+        label: `Use version ${i + 1}${heads.length > 1 ? " and publish" : " locally"}`,
         note: value, publish: heads.length > 1, mutate: !same(local, value),
       });
     }
@@ -44,7 +44,7 @@ function decide(change: Omit<Change, "action" | "choices">, changedHere: boolean
     : result("Import", { label: file ? receive : "Delete local memory", note: file, publish: false, mutate: true });
 }
 
-function plan({ channel, notes, bindings }: SyncSnapshot, { revisions, heads }: History) {
+function plan({ channel, notes, bindings, originals }: SyncSnapshot, { revisions, heads }: History) {
   const groups = new Map<string, string[]>();
   const local = new Map(notes.map((note) => [note.id, note]));
   const tracked = new Map(bindings.map((row) => [row.key, row]));
@@ -108,7 +108,7 @@ function plan({ channel, notes, bindings }: SyncSnapshot, { revisions, heads }: 
     const key = initialKey(channel, text);
     if (!shareable(text) || groups.has(key) || owners.has(text) || byText.get(text)!.length > 1) { blocked++; continue; }
     const note = { kind, text };
-    changes.push({ key, heads: [], files: [], localId: id, local: note, action: "Share",
+    changes.push({ key, heads: [], files: [], localId: id, local: note, action: "Share", original: originals.has(id),
       choices: [{ label: "Share this memory", note, publish: true, mutate: false }] });
   }
   return { channel, changes, blocked };

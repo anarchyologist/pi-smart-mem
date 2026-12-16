@@ -240,7 +240,7 @@ Use a new, dedicated **private** bare Git repository that only you control. Anyo
 
 1. On Linux or macOS, finish `/psm-setup`. Pairing uses system Git and OpenSSH. On a trusted machine, create an empty repository with `umask 077` and `git init --bare --template= --object-format=sha1 /absolute/path/notes.git`. Use its canonical absolute path locally. For another device use `ssh://user@host/absolute/path/notes.git` with a verified host key and noninteractive key authentication. SSH uses the default port and ignores SSH config files. The server must allow shell access to Git; hosted Git-only accounts generally won't work.
 2. In terminal Pi, open the project on **each** device and run `/psm-sync identity`. Check that the Git channel matches across devices. The local project ID can differ. This needs one unambiguous network `origin`; a folder name or project marker isn't enough. Only enroll trusted checkouts. Matching origin strings do not authenticate a checkout.
-3. In the Pi profile's `pi-smart-mem/` directory, create a private `pairing.json` (owner only, mode `0600`). Keep it outside Git checkouts on a real, non-symlinked path. Use the local ID and channel shown on that device in place of the placeholders:
+3. In the Pi profile's `pi-smart-mem/` directory, create a private `pairing.json` (owner only, mode `0600`). Keep it outside Git checkouts on a real, non-symlinked path. Check the directory and its parents: they must be owned by you or root and not writable by others (except sticky temporary directories). For example, if Pi created your own private profile directories with mode `0775`, remove group and other write access with `chmod go-w ~/.pi ~/.pi/agent ~/.pi/agent/pi-smart-mem`. Don't change shared or system directories. Use the local ID and channel shown on that device in place of the placeholders:
 
    ```json
    {
@@ -253,7 +253,7 @@ Use a new, dedicated **private** bare Git repository that only you control. Anyo
    }
    ```
 
-4. Enroll the same set of channels on both sides. Set `global` to `true` on both to also review global memories, or use `"projects": {}` with global enabled for global only. Restart Pi and run `/psm-sync now` in a paired project. For global scope append ` global` to any command below.
+4. Enroll the same set of channels on both sides. A channel present in the repository but missing from your configuration pauses the entire exchange. Check both configurations before enabling a missing channel. If you no longer trust a channel, leave pairing paused. Set `global` to `true` on both to also review global memories, or use `"projects": {}` with global enabled for global only. Restart Pi and run `/psm-sync now` in a paired project. For global scope append ` global` to any command below.
 
 | Command | What it does |
 | --- | --- |

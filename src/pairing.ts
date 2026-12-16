@@ -58,7 +58,10 @@ async function configuration(directory: string) {
     || info.uid !== process.getuid?.() || info.mode & 0o077 || await realpath(file) !== file) throw invalid();
   for (let path = directory; path !== dirname(path); path = dirname(path)) {
     const dir = await lstat(path);
-    if (await lstat(join(path, ".git")).catch(missing) || (dir.mode & 0o022 && !(dir.mode & 0o1000))) throw invalid();
+    if (dir.mode & 0o022 && !(dir.mode & 0o1000)) {
+      throw new SyncError("Pairing paused. Check parent directory permissions: the profile and its ancestors must not be group- or world-writable.");
+    }
+    if (await lstat(join(path, ".git")).catch(missing)) throw invalid();
     if (dir.uid !== info.uid && (dir.uid !== 0 || path === directory)) throw invalid();
   }
   return readFile(file, "utf8");
@@ -81,5 +84,5 @@ export async function pairing(directory: string): Promise<Peer | undefined> {
     return { ...options, root, recheck: async () => {
       if (await configuration(directory) !== raw || !await pinned()) throw invalid();
     } };
-  } catch { throw invalid(); }
+  } catch (error) { throw error instanceof SyncError ? error : invalid(); }
 }

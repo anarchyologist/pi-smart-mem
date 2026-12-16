@@ -11,7 +11,7 @@ import { MemoryStore } from "../src/memory-store.ts";
 import { resolveProject } from "../src/project.ts";
 import { apply, preview } from "../src/sync.ts";
 import { inbox } from "../src/sync-command.ts";
-import { history, revisionId, shareable, syncFolder, withWriter } from "../src/sync-files.ts";
+import { history, revisionId, shareable, syncFolder } from "../src/sync-files.ts";
 
 const exec = promisify(execFile);
 const git = (cwd, ...args) => exec("git", args, { cwd, env: { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" } });
@@ -66,6 +66,21 @@ test("an approved preview cannot outlive an unambiguous project identity", async
   assert.deepEqual(await readdir(folder.path), []);
   const local = await device(a.cwd);
   await assert.rejects(local.preview(), /unique network project/);
+});
+
+test("a linked worktree must also have one matching effective origin", async (t) => {
+  const { root, device, folder } = await fixture(t);
+  const a = await device("https://example.test/team/one.git");
+  await git(a.cwd, "-c", "user.name=Test", "-c", "user.email=test@example.test", "commit", "--allow-empty", "-qm", "Initial");
+  await git(a.cwd, "config", "extensions.worktreeConfig", "true");
+  const cwd = join(root, "linked");
+  await git(a.cwd, "worktree", "add", "--detach", cwd);
+  const target = { scope: "project", cwd };
+  await a.add("Use short examples");
+  const { channel, changes: [change] } = await preview(a.store, target, folder);
+  await git(cwd, "config", "--worktree", "remote.origin.url", "https://example.test/team/two.git");
+  await assert.rejects(apply(a.store, target, folder, channel, change, 0, embed), /unique network project/);
+  assert.deepEqual(await readdir(folder.path), []);
 });
 
 test("same Git project round trips approved text and kind only, with local identity, weights and vectors", async (t) => {
@@ -211,7 +226,10 @@ test("stale local and folder previews, writer races and failed embeddings never 
     return vector;
   }), /preview changed/);
   assert.deepEqual(await b.list(), []);
-  await withWriter(folder, () => assert.rejects(b.accept("Import"), /lock/));
+  // Simulate process death after the atomic publish link, before temp cleanup.
+  const [revision] = await readdir(folder.path);
+  await link(join(folder.path, revision), join(folder.path, '.psm-publish'));
+  await mkdir(join(folder.path, '.psm-writing'));
   await b.accept("Import");
   assert.equal((await b.list())[0].text, "Third");
   assert.deepEqual((await b.preview()).changes, []);

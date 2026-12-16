@@ -53,14 +53,17 @@ export const ledger = (root: string, project: string, channel: string) => join(r
 
 export function originalBatch(enabledLedger: (project: string) => Promise<string | undefined>) {
   const pending = new Map<string, { file: string; ids: string[] }>();
-  async function add(note: Memory) {
-    if (!note.project || blockedText(note.text) || needsReview(note)) return;
-    const file = await enabledLedger(note.project).catch(() => undefined);
+  async function prepare(project: string, draft: Note) {
+    if (blockedText(draft.text) || needsReview(draft)) return;
+    const file = await enabledLedger(project).catch(() => undefined);
     if (!file) return;
-    const current = pending.get(note.project);
-    const ids = current?.file === file ? current.ids : [];
-    ids.push(originalId(note.id, note));
-    pending.set(note.project, { file, ids });
+    return (note: Memory) => {
+      if (note.project !== project || note.text !== draft.text || note.kind !== draft.kind) return;
+      const current = pending.get(project);
+      const ids = current?.file === file ? current.ids : [];
+      ids.push(originalId(note.id, note));
+      pending.set(project, { file, ids });
+    };
   }
   async function finish(aborted: boolean) {
     const batch = [...pending];
@@ -75,7 +78,7 @@ export function originalBatch(enabledLedger: (project: string) => Promise<string
       } catch { /* Local saves stand; missing receipts require individual review. */ }
     }
   }
-  return { add, finish };
+  return { prepare, finish };
 }
 
 export async function originals(root: string, project: string, channel: string) {

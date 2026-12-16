@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { link, lstat, mkdir, open, opendir, realpath, rmdir, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, open, opendir, realpath, unlink, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { memoryKinds, SyncError, type MemoryKind } from "./memory-store.ts";
 
@@ -62,6 +62,10 @@ async function checkFolder(folder: Folder) {
 
 export async function history(folder: Folder, channel: string): Promise<History> {
   await checkFolder(folder);
+  // Recover a crash either side of link(), before validating link counts.
+  await unlink(join(folder.path, ".psm-publish")).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
   const prefix = `psm-${channel}-`;
   const revisions = new Map<string, Revision>();
   const parents = new Set<string>();
@@ -96,14 +100,11 @@ export async function history(folder: Folder, channel: string): Promise<History>
   return { revisions, heads, bytes: total };
 }
 
-// Serialize cooperating writers across databases. A crash leaves a visible
-// recovery step, not a timeout that could steal a live writer's lock.
+// The caller holds exchange.lock. A process death releases that lock; a
+// directory used as a second lock would instead strand the whole profile.
 export async function withWriter<T>(folder: Folder, action: (stage: (revision: Revision, files: History) => Promise<() => Promise<void>>) => Promise<T>): Promise<T> {
   await checkFolder(folder);
-  const lock = join(folder.path, ".psm-writing");
-  try { await mkdir(lock, { mode: 0o700 }); }
-  catch { throw new SyncError("Cannot lock folder. Check permissions or an interrupted .psm-writing directory."); }
-  const temp = join(lock, randomUUID());
+  const temp = join(folder.path, ".psm-publish");
   try {
     return await action(async (revision, files) => {
       await checkFolder(folder);
@@ -122,6 +123,5 @@ export async function withWriter<T>(folder: Folder, action: (stage: (revision: R
     });
   } finally {
     await unlink(temp).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; });
-    await rmdir(lock);
   }
 }

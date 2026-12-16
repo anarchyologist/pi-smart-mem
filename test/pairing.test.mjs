@@ -48,6 +48,17 @@ test("local by default; only the private profile can enroll channels and authori
   assert.equal(await pairing(dir), undefined);
 });
 
+test("pairing explains and rejects a group-writable parent even with a private file", { skip }, async t => {
+  const { dir, config } = await profile(t);
+  const profileDir = join(dir, "pi-smart-mem");
+  await mkdir(profileDir, { mode: 0o700 });
+  await writeFile(join(profileDir, "pairing.json"), JSON.stringify(config), { mode: 0o600 });
+  await chmod(dir, 0o775);
+  await assert.rejects(pairing(profileDir), /parent directory permissions/);
+  await chmod(dir, 0o755);
+  assert.ok(await pairing(profileDir));
+});
+
 test("configuration links, redirected history and a lost pin cannot redirect earlier approvals", { skip }, async t => {
   const { dir, file, configure } = await profile(t);
   const outside = await profile(t);

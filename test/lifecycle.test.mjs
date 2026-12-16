@@ -112,7 +112,7 @@ test("unpaired Pi keeps memories local and creates no pairing state", async (t) 
   assert.deepEqual(errors, []);
 });
 
-for (const scenario of ["normal", "overlap", "compact", "partial"]) test(`paired RPC lifecycle: ${scenario}`, {
+for (const scenario of ["normal", "length", "failed-followup", "overlap", "compact", "partial"]) test(`paired RPC lifecycle: ${scenario}`, {
   timeout: 45_000, skip: !["linux", "darwin"].includes(process.platform),
 }, async (t) => {
   let root, repo;
@@ -162,6 +162,24 @@ for (const scenario of ["normal", "overlap", "compact", "partial"]) test(`paired
         assert.deepEqual(errors,[]);
         return;
       }
+    } else if (scenario === 'length' || scenario === 'failed-followup') {
+      const marker = join(root, (await readdir(root)).find(n => n.startsWith('checked-')));
+      const before = (await stat(marker)).mtimeMs;
+      let followed = false;
+      if (scenario === 'failed-followup') {
+        faux.setResponses([add, async () => {
+          await session.followUp('Unrelated question');
+          return fauxAssistantMessage('', {stopReason:'error', errorMessage:'fixture failure'});
+        }, () => { followed = true; return done(); }]);
+      } else faux.setResponses([add, fauxAssistantMessage('Truncated', {stopReason:'length'})]);
+      await session.prompt('Run the fixture');
+      await waitFor(async () => (await stat(marker)).mtimeMs > before, 'check after interrupted turn');
+      assert.equal(followed, scenario === 'failed-followup');
+      await withFileLock(join(root,'exchange.lock'),async()=>{});
+      assert.deepEqual(await readdir(join(repo,'refs','heads')), []);
+      assert.equal((await readdir(root)).some(name => name.startsWith('originals-')), false);
+      assert.deepEqual(errors, []);
+      return;
     } else if (scenario === 'overlap') {
       const started = Promise.withResolvers(), next = Promise.withResolvers(), running = Promise.withResolvers();
       faux.setResponses([add,done(),()=>{started.resolve();return held.promise},()=>{running.resolve();return next.promise}]);

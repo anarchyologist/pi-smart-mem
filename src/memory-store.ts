@@ -18,7 +18,7 @@ export type LinkPair = { from: string; to: string };
 export class SyncError extends Error {}
 export type SyncScope = { scope: "global" } | { scope: "project"; cwd: string };
 export type SyncBinding = { key: string; local: string; base: string | null };
-export type SyncSnapshot = { channel: string; notes: Memory[]; bindings: SyncBinding[] };
+export type SyncSnapshot = { channel: string; notes: Memory[]; bindings: SyncBinding[]; originals: Set<string> };
 type SyncMutation = { text: string; kind: MemoryKind; embedding: Embedding } | null;
 type StoredMemory = Omit<Memory, "id" | "scope"> & { id: RecordId<"memory", string> };
 type Search = { text: string; embedding: Embedding; limit: number; scope?: Scope; kind?: MemoryKind };
@@ -70,6 +70,17 @@ function validateEmbedding(space: EmbeddingSpace, embedding: Embedding): void {
 }
 
 const syncTable = "DEFINE TABLE IF NOT EXISTS smart_sync SCHEMALESS PERMISSIONS NONE;";
+// A settled fingerprint alone cannot distinguish an edit followed by a revert.
+// Track eligible creates under the database lock and revoke on the first change,
+// including raw queries and other sessions. Never change cleanup's revisedAt clock.
+const trackOriginal = `BEGIN TRANSACTION;
+  DEFINE TABLE IF NOT EXISTS smart_original SCHEMALESS PERMISSIONS NONE;
+  DEFINE EVENT IF NOT EXISTS revoke_original ON memory
+    WHEN $event = 'DELETE' OR ($event = 'UPDATE' AND
+      ($before.text != $after.text OR $before.kind != $after.kind OR $before.project != $after.project))
+    THEN { DELETE type::record('smart_original', record::id($before.id)); };
+  CREATE $original SET project = $project;
+  COMMIT TRANSACTION;`;
 const inventoryTables = ["memory", "smart_skill", "smart_pin"];
 const dataTables = ["memory_link", "memory_incident", ...inventoryTables, "smart_transcript"];
 
@@ -201,7 +212,7 @@ export class MemoryStore {
     }, signal);
   }
 
-  async add(draft: Draft, embedding: Embedding, signal?: AbortSignal): Promise<Memory> {
+  async add(draft: Draft, embedding: Embedding, signal?: AbortSignal, original = false): Promise<Memory> {
     const project = draft.scope === "project" ? this.#project : undefined;
     if (draft.scope === "project" && project === undefined) throw new Error("No current project for this memory");
     return this.#use(async (db) => {
@@ -214,6 +225,10 @@ export class MemoryStore {
         id: record(randomUUID()), text: draft.text, kind: draft.kind, project, embedding: embedding.values,
       });
       this.#changed(draft.scope);
+      if (project && original) {
+        try { await db.query(trackOriginal, { original: new RecordId("smart_original", row.id.id), project }); }
+        catch { /* Missing provenance keeps the successful local save private. */ }
+      }
       return memory(row);
     });
   }
@@ -483,7 +498,16 @@ export class MemoryStore {
       }
       const [rows] = await db.query<[StoredMemory[]]>(`SELECT ${projection} FROM memory WHERE project = $project ORDER BY id`, { project });
       const notes = rows.map(memory);
-      return run({ channel, notes, bindings }, async ({ key, local, base }, mutation, publish) => {
+      const originals = new Set<string>();
+      if (project) {
+        try {
+          const [ids] = await db.query<[string[]]>("SELECT VALUE record::id(id) FROM smart_original WHERE project = $project", { project });
+          for (const id of ids) originals.add(id);
+        } catch (error) {
+          if (!(error instanceof NotFoundError) || error.tableName !== "smart_original") throw error;
+        }
+      }
+      return run({ channel, notes, bindings, originals }, async ({ key, local, base }, mutation, publish) => {
         let write = "";
         if (mutation !== undefined) {
           const exists = notes.some((note) => note.id === local);

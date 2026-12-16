@@ -131,6 +131,8 @@ test('approved offline publications retry across contexts; cached routine receip
   await a.add('Policy fixture', 'guideline');
   for (const c of (await a.inspect()).changes) assert.equal((await a.accept(c)).queued, true);
   a.peer.remote = b.peer.remote;
+  // Cross-scope retries respect the same device-wide backoff as the original scope.
+  await utimes(join(a.peer.root, 'offline'), 1, 1);
   for (const pc of [a,b]) await cycle(pc.peer, [{ ...pc.run, target: {scope:'global'} }], new AbortController().signal, true);
   assert.deepEqual(await b.list(), []);
   const ctx = { cwd: b.run.target.cwd, mode: 'rpc', ui: { notify: text => text } };
@@ -193,13 +195,16 @@ test('a failed embedding does not immediately exchange or warn again', async t =
   assert.equal((await b.list()).length, 1);
 });
 
-test('approval delivery clears the offline flag before a later outage', async t => {
+test('approvals queue during offline backoff until an explicit now or a due retry', async t => {
   const [a,b] = await pair(t,'global');
   a.peer.remote = join(a.peer.root,'missing');
   await assert.rejects(a.sync(true));
   a.peer.remote = b.peer.remote;
   await a.add('Reviewed fixture');
-  assert.equal((await a.accept(...(await a.inspect()).changes)).queued, false);
+  assert.equal((await a.accept(...(await a.inspect()).changes)).queued, true);
+  assert.ok((await readdir(a.peer.root)).includes('offline'));
+  assert.equal((await b.inspect()).revisionIds.size, 0);
+  await a.sync();
   assert.ok(!(await readdir(a.peer.root)).includes('offline'));
   a.peer.remote = join(a.peer.root,'missing');
   await assert.rejects(a.sync(true));
@@ -221,11 +226,10 @@ async function autoSharePair(t) {
   const devices = await pair(t);
   for (const pc of devices) {
     pc.peer.autoShare = true;
-    const add = pc.add;
-    pc.add = async (...args) => {
-      const note = await add(...args);
+    pc.add = async (text, kind = 'note') => {
       const batch = originalBatch(async () => pc.peer.autoShare ? ledger(pc.peer.root, pc.store.project, pc.channel) : undefined);
-      await batch.add(note);
+      const tools = memoryTools(() => pc.store, () => assert.fail(), async () => vector, batch.prepare);
+      const {value: note} = await tools.find(tool => tool.name === toolNames.memoryAdd).call({scope:'project',kind,text});
       await batch.finish(false);
       return note;
     };
@@ -236,10 +240,28 @@ async function autoSharePair(t) {
 const texts = async pc => (await pc.list()).map(n => n.text).sort();
 const rpc = (pc, notify = () => {}) => ({ cwd: pc.run.target.cwd, mode: 'rpc', ui: { notify } });
 
+test('restoring edited text or kind cannot revive an automatic receipt', async t => {
+  const [a,b] = await autoSharePair(t);
+  const first = await a.add('First original');
+  const stale = (await a.inspect()).changes[0];
+  await a.store.replace(first.id, 'Intermediate version', vector);
+  await a.store.replace(first.id, first.text, vector);
+  const second = await a.add('Second original');
+  await a.store.reclassify([{note:second,kind:'preference'}]);
+  const changed = (await a.list()).find(n => n.id === second.id);
+  assert.equal(changed.kind, 'preference');
+  await a.store.reclassify([{note:changed,kind:'note'}]);
+  const third = await a.add('Unchanged original');
+  await a.store.replace(third.id, third.text, vector);
+  await a.sync(); await b.sync();
+  assert.deepEqual(await texts(b), [third.text]);
+  await assert.rejects(a.accept(stale), /preview changed/);
+});
+
 test('auto-share observes actual memory_add results, not replacements or ambiguous prose', async t => {
   const [a,b] = await autoSharePair(t);
   const batch = originalBatch(async () => ledger(a.peer.root, a.store.project, a.channel));
-  const tools = memoryTools(() => a.store, () => assert.fail(), async () => vector, batch.add);
+  const tools = memoryTools(() => a.store, () => assert.fail(), async () => vector, batch.prepare);
   const add = text => tools.find(tool => tool.name === toolNames.memoryAdd).call({scope:'project',kind:'note',text});
   const {value} = await add('Draft before first publication');
   await a.store.replace(value.id, 'Revised before first publication', vector);
@@ -262,7 +284,7 @@ test('settled writes bypass a warm check once, without sending drafts or echoing
   const settle = () => cycle(a.peer, [{ ...a.run, afterTurn: true }], new AbortController().signal, true, seen);
   await settle(); // warm both the machine throttle and the session cache
   const batch = originalBatch(async () => ledger(a.peer.root, a.store.project, a.channel));
-  const tools = memoryTools(() => a.store, () => assert.fail(), async () => vector, batch.add);
+  const tools = memoryTools(() => a.store, () => assert.fail(), async () => vector, batch.prepare);
   const call = async (name, args) => (await tools.find(tool => tool.name === name).call(args)).value;
   const add = text => call(toolNames.memoryAdd, { scope:'project', kind:'note', text });
   await add('Aborted turn');
@@ -446,6 +468,18 @@ test('auto-share excludes recovery codes and chat records; ambiguous mentions st
   assert.deepEqual(await texts(b), [ordinary.text]);
 });
 
+test('ambiguous duplicates are reviewable without an unsafe approval option', async t => {
+  const [a, b] = await pair(t);
+  for (const device of [a, b, b]) await device.add('Same text');
+  await a.accept((await a.inspect()).changes[0]);
+  assert.match((await b.sync(true)).join(), /1 shared change needs/);
+  const { screens } = await terminal(b, 'review', [1]);
+  assert.match(screens[0], /Blocked: check for duplicates/);
+  assert.doesNotMatch(screens[0], /Record match|Add local memory/);
+  assert.match((await b.sync()).join(), /1 declined/);
+  assert.equal((await b.list()).length, 2);
+});
+
 test('conflicts retain safe choice indices', async t => {
   const [a,b] = await autoSharePair(t);
   const original = await a.add('Shared version');
@@ -465,7 +499,7 @@ test('conflicts retain safe choice indices', async t => {
   }}};
   await pairedCommand(a.peer,'review',ctx,a.store,a.run.embed);
   assert.doesNotMatch(screens.join(), /DB_URL|Publish local version/);
-  assert.match(screens[1], /Use file 1 locally/);
+  assert.match(screens[1], /Use version 1 locally/);
   assert.deepEqual(await texts(a), ['Safe peer edit']);
 });
 
