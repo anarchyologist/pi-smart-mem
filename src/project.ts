@@ -106,10 +106,10 @@ export async function syncProject(db: Surreal, cwd: string, project: string) {
     for (const dir of new Set([root, cwd])) {
       const { stdout } = await git(dir, "config", "--null", "--get-all", "remote.origin.url");
       if (stdout !== `${origin}\0`) return;
-      // insteadOf can switch HTTPS to SSH without changing the repository.
+      // A matching channel doesn't prove a rewrite is safe: SSH paths can
+      // be absolute or home-relative on the same host.
       const result = await git(dir, "remote", "get-url", "--all", "origin");
-      const effective = result.stdout.replace(/\r?\n$/, "");
-      if (!networkOrigin(effective) || originKey(effective, root) !== key) return;
+      if (result.stdout !== `${origin}\n`) return;
     }
     return key;
   }

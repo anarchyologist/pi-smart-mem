@@ -486,7 +486,7 @@ export class MemoryStore {
     return this.#use(async (db) => {
       const project = target.scope === "project" ? this.#project : undefined;
       const channel = target.scope === "global" ? "global" : project && await syncProject(db, target.cwd, project);
-      if (!channel) throw new SyncError("No unique network project. Check your Git origin and project marker.");
+      if (!channel) throw new SyncError("No unique network project. Check the project marker and use one Git origin without insteadOf rewrites.");
       let bindings: SyncBinding[] = [];
       try {
         const [rows] = await db.query<[(SyncBinding & { channel: string; project?: string })[]]>(`

@@ -68,17 +68,21 @@ test("an approved preview cannot outlive an unambiguous project identity", async
   await assert.rejects(local.preview(), /unique network project/);
 });
 
-test("Git URL rewrites must preserve the same network project", async (t) => {
-  const { device } = await fixture(t);
-  const a = await device("https://example.test/team/one.git");
-  const { channel } = await a.preview();
-  await git(a.cwd, "config", "url.git@example.test:.insteadOf", "https://example.test/");
-  assert.equal((await a.preview()).channel, channel);
-  for (const prefix of ["git@other.test:team/", "git@example.test:other/", "person@example.test:team/"]) {
-    const rule = `url.${prefix}.insteadOf`;
-    await git(a.cwd, "config", rule, "https://example.test/team/");
-    await assert.rejects(a.preview(), /unique network project/);
-    await git(a.cwd, "config", "--unset", rule);
+test("an origin rewrite invalidates preview and approval even when host and path normalize alike", async (t) => {
+  const { device, folder } = await fixture(t);
+  for (const [from, to] of [
+    ["ssh://git@example.test/", "git@example.test:"],
+    ["git@example.test:", "ssh://git@example.test/"],
+    ["https://example.test/", "git@example.test:"],
+    ["https://example.test/", "git@other.test:"],
+  ]) {
+    const a = await device(`${from}srv/team/one.git`);
+    await a.add("Use short examples");
+    const { channel, changes: [change] } = await a.preview();
+    await git(a.cwd, "config", `url.${to}.insteadOf`, from);
+    await assert.rejects(a.preview(), /unique network project.*insteadOf/);
+    await assert.rejects(apply(a.store, a.target, folder, channel, change, 0, embed), /unique network project.*insteadOf/);
+    assert.deepEqual(await readdir(folder.path), []);
   }
 });
 
