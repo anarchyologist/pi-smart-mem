@@ -39,5 +39,9 @@ export async function startServer(port, credentials = { username: "psm_test", pa
       break;
     } finally { await db.close().catch(() => {}); }
   }
-  return { url, credentials, stop: async () => { child.kill(); await once(child, "exit").catch(() => {}); } };
+  return { url, credentials, stop: async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    child.kill();
+    await once(child, "exit");
+  } };
 }

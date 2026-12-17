@@ -2056,5 +2056,22 @@ test("with a shared server, Pi reads pins and saves skills remotely while transc
   await assert.rejects(withDatabase(dbPath, false, (db) => db.query("SELECT * FROM mem_config").collect()), /mem_config/);
   assert.deepEqual(await remote.run((db) => db.query("SELECT VALUE id FROM smart_transcript").collect()), [[]]);
   assert.deepEqual(alerts.filter(([, level]) => level !== "info"), []);
+
+  // The server stops mid-session, then returns: a later prompt picks memories up again.
+  await server.stop();
+  const systems = [];
+  const capture = ({ messages }) => { systems.push(getCurrentSystemPrompt(messages)); return fauxAssistantMessage("ok"); };
+  faux.setResponses([capture]);
+  await session.prompt("Is the server there?");
+  assert.doesNotMatch(systems.at(-1), /Shared pin fixture/);
+  assert.equal(alerts.filter(([message]) => message.includes("shared database unavailable")).length, 1);
+  const restarted = await startServer(new URL(server.url).port, server.credentials);
+  t.after(() => restarted.stop());
+  await new MemoryStore(undefined, remote).initialize({ model, dimensions });
+  await new Archive(remote, undefined, unusedTranscripts).pin("global", "Returned pin fixture");
+  await delay(2_100);
+  faux.setResponses([capture]);
+  await session.prompt("Is the server back?");
+  assert.match(systems.at(-1), /Returned pin fixture/);
   assert.deepEqual(errors, []);
 });

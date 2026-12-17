@@ -514,7 +514,8 @@ export default function smartMemory(pi: ExtensionAPI): void {
     if (remoteFailure) await reconnectShared(ctx);
     if (!activePreset) return;
     let pins: string[] = [];
-    if (!memoryPaused(ctx)) {
+    // Reading pins is also the retry: during backoff it fails fast, afterwards it reconnects.
+    if (!remoteFailure) {
       try { pins = await archive.pins(); }
       catch (error) {
         if (!remote) throw error;
