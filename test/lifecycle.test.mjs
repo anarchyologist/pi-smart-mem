@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1966,5 +1967,59 @@ test("subagent uses exposed memory tool without automatic review or injection", 
   assert.equal(faux.state.callCount, 2);
   assert.deepEqual(rows(sessionManager), []);
   assert.deepEqual(injections(sessionManager), []);
+  assert.deepEqual(errors, []);
+});
+
+test("an unreachable shared database keeps Pi and transcript search working without writing memories locally", async (t) => {
+  const closed = createServer();
+  await once(closed.listen(0, "127.0.0.1"), "listening");
+  const { port } = closed.address();
+  await new Promise((resolve) => closed.close(resolve));
+  const password = "lifecycle-secret-password";
+  let pick;
+  const menus = [];
+  const { session, faux, directory, alerts, errors } = await fixture(t, { setup: true,
+    beforeBind: async (cwd) => {
+      const smartMem = join(cwd, "agent", "pi-smart-mem");
+      await new SettingsFile(smartMem).update({ sharedDatabase: `ws://127.0.0.1:${port}` });
+      await writeFile(join(smartMem, "shared-database-credentials.json"), JSON.stringify({ username: "psm", password }), { mode: 0o600 });
+    },
+    select: async (title, options) => {
+      menus.push(options);
+      const label = title === "Smart Mem settings" && pick ? options.find((option) => option.startsWith(pick)) : undefined;
+      pick = undefined;
+      return label;
+    },
+  });
+  const dbPath = join(directory, "db");
+  const warnings = () => alerts.filter(([message, level]) => level === "warning" && message.includes("shared database unavailable"));
+  assert.equal(warnings().length, 1);
+  assert.match(warnings()[0][0], /unreachable\. Memory features pause until it reconnects; transcript search still works/);
+  assert.ok(!alerts.some(([message]) => message.includes("/psm-setup")));
+
+  const results = [];
+  const lastResult = (messages) => messages.findLast(({ role }) => role === "toolResult");
+  faux.setResponses([
+    () => fauxAssistantMessage(fauxToolCall("psm_memory_add", { scope: "global", kind: "note", text: "Remember the fixture" })),
+    ({ messages }) => { results.push(lastResult(messages)); return fauxAssistantMessage(fauxToolCall("psm_session_search", { query: "marker" })); },
+    ({ messages }) => { results.push(lastResult(messages)); return fauxAssistantMessage("Done"); },
+  ]);
+  await session.prompt("Check the transcript fixture marker");
+  assert.equal(results[0].isError, true);
+  assert.match(contentText(results[0].content), /shared database is unavailable: Smart Mem shared database is unreachable/);
+  assert.equal(results[1].isError, false);
+  await waitFor(async () => (await new Archive(dbPath).searchTranscripts("marker")).length > 0, "the local transcript index");
+  await assert.rejects(withDatabase(dbPath, false, (db) => db.query("SELECT * FROM mem_config").collect()), /mem_config/);
+
+  faux.setResponses([fauxAssistantMessage("Still chatting")]);
+  await session.prompt("Can Pi still chat?");
+  assert.equal(warnings().length, 1);
+  pick = "Database access";
+  await session.prompt("/psm-settings");
+  assert.ok(menus[0].includes("Database access (this session): Unavailable"));
+  assert.ok(menus[0].includes(`Shared database: 127.0.0.1:${port}`));
+  assert.ok(alerts.some(([message]) => message.startsWith("Database access is unavailable with a shared database")));
+  const log = await readFile(join(directory, "smart-mem.log"), "utf8");
+  assert.doesNotMatch(log, new RegExp(`${password}|ws://`));
   assert.deepEqual(errors, []);
 });

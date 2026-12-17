@@ -4,7 +4,7 @@ import { join, relative, sep } from "node:path";
 import { type FileEntry, parseSessionEntries } from "@earendil-works/pi-coding-agent";
 import { RecordId } from "surrealdb";
 import { withDatabase, type DatabaseTarget } from "./database.ts";
-import type { Scope } from "./memory-store.ts";
+import { transcriptSchema, type Scope } from "./memory-store.ts";
 
 export function contentText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -36,6 +36,11 @@ export function transcriptParts(entries: FileEntry[]): TranscriptPart[] {
     if (text) parts.push({ entry: record.id ?? `legacy:${position}`, role, text, timestamp: record.timestamp });
   }
   return parts;
+}
+
+// The local transcript index of an installation whose memories live on a shared server.
+export async function initializeTranscripts(path: string): Promise<void> {
+  await withDatabase(path, true, (db) => db.query(transcriptSchema).collect());
 }
 
 export class Archive {

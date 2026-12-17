@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { convertToLlm, getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Message } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { Archive, contentText } from "./src/archive.ts";
+import { Archive, contentText, initializeTranscripts } from "./src/archive.ts";
 import { embeddingDevice, embeddingDeviceLabel, models, type Device, type ModelPreset, type Progress } from "./src/embeddings.ts";
 import { migrateHermes } from "./src/hermes-migration.ts";
 import { readHermesSource } from "./src/hermes-source.ts";
@@ -14,15 +14,18 @@ import { cleanupConflicts, cleanupMode, conflictGuidance } from "./src/conflict-
 import { Diagnostics } from "./src/diagnostics.ts";
 import { databaseQueryDescription, queryDatabase, type DatabaseAccessMode } from "./src/database-access.ts";
 import { commands } from "./src/commands.ts";
+import type { DatabaseTarget } from "./src/database.ts";
 import { checkFileLockBackend } from "./src/file-lock.ts";
 import { JobQueue } from "./src/job-queue.ts";
 import { MemoryPanel, memoryPanelShortcut, type Activity, type Level } from "./src/memory-panel.ts";
 import { MemoryStore, type Scope } from "./src/memory-store.ts";
 import { lookupNames, memoryTools, operation, registerTools, sessionSearchTool, toolNames } from "./src/memory-tools.ts";
 import { resolveProject } from "./src/project.ts";
+import { RemoteDatabase } from "./src/remote-database.ts";
 import { detectTrigger, injectionText, newReport, reviewTask, reviewTitle, runModel, type ModelContext, type RunReport, type Trigger, type UserTrigger } from "./src/review.ts";
 import { reviewEvidence } from "./src/review-evidence.ts";
 import { chooseEmbeddingModel, enableWindowsGpu, openSettings, prompt, SettingsFile, type Settings } from "./src/settings.ts";
+import { configureSharedDatabase, readSharedCredentials } from "./src/shared-database.ts";
 import { SharedEmbeddings } from "./src/shared-embeddings.ts";
 
 const injectedType = "smart-mem-injection";
@@ -58,6 +61,7 @@ async function fallbackProgress<T>(ctx: ExtensionContext, title: string, action:
 }
 
 type ReviewRow = RunReport & { trigger: Trigger; status: string };
+const sharedAccessReason = "Database access is unavailable with a shared database. Raw queries rely on the restricted capabilities of the local embedded engine, which a server does not apply.";
 const skipSummary = (count: number) => count ? ` · Skipped ${count} ${count === 1 ? "note" : "notes"}` : "";
 
 export default function smartMemory(pi: ExtensionAPI): void {
@@ -67,8 +71,14 @@ export default function smartMemory(pi: ExtensionAPI): void {
   let activePreset: ModelPreset | undefined;
   let lockProblem: string | undefined;
   let project: string | undefined;
-  let store = new MemoryStore(project, dbPath);
-  let archive = new Archive(dbPath, project);
+  // Memories use the shared server when configured. Transcripts always stay in the local store.
+  let remote: RemoteDatabase | undefined;
+  let target: DatabaseTarget = dbPath;
+  let transcriptsReady = false;
+  let remoteFailure: string | undefined;
+  let offlineWarned = false;
+  let store = new MemoryStore(project, target);
+  let archive = new Archive(target, project, dbPath);
   let activeContext: ExtensionContext | undefined;
   let databaseAccess: DatabaseAccessMode = "Disabled";
   let debugDatabaseQueries = false;
@@ -107,7 +117,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
   const reportError = (ctx: ExtensionContext, error: unknown, timeoutMs?: number) => notify(ctx, `Smart Mem: ${String(error)}`, "error", String(error), timeoutMs);
   const jobs = new JobQueue((titles) => panel.setQueued(titles), (error) => { if (activeContext) reportError(activeContext, error); });
   async function refreshCounts(ctx: ExtensionContext) {
-    if (!panel.mounted || !activePreset) return;
+    if (!panel.mounted || !activePreset || remote?.problem) return;
     try { panel.setCounts(await store.inventory()); }
     catch (error) { reportError(ctx, error); }
   }
@@ -153,18 +163,36 @@ export default function smartMemory(pi: ExtensionAPI): void {
   let lastContext: { projected: Message[]; actual: Message[] } | undefined;
 
   function getStore() {
-    if (!activePreset) throw new Error(lockProblem ?? `Smart Mem is not set up. Run /${commands.setup} in a main session`);
-    return store;
+    if (activePreset) return store;
+    if (remoteFailure) throw new Error(`Smart Mem shared database is unavailable: ${remoteFailure}. It reconnects on a later prompt.`);
+    throw new Error(lockProblem ?? `Smart Mem is not set up. Run /${commands.setup} in a main session`);
   }
   function getArchive() { getStore(); return archive; }
+  function getTranscripts() { return transcriptsReady ? archive : getArchive(); }
+  function warnOffline(ctx: ExtensionContext, problem: unknown) {
+    if (offlineWarned) return;
+    offlineWarned = true;
+    const reason = problem instanceof Error ? problem.message : String(problem);
+    notify(ctx, `Smart Mem shared database unavailable: ${reason}. Memory features pause until it reconnects; transcript search still works.`, "warning");
+  }
+  // Pins, injection, reviews and linking skip quietly while the shared server is unavailable.
+  function memoryPaused(ctx: ExtensionContext) {
+    const problem = remoteFailure ?? remote?.problem;
+    if (problem) warnOffline(ctx, problem);
+    return !!problem;
+  }
   function preset(model: string): ModelPreset {
     const match = models.find((item) => item.model === model);
     if (!match) throw new Error(`Unsupported Smart Mem embedding model: ${model}`);
     return match;
   }
   async function readActivePreset(upgrade?: Parameters<MemoryStore["embeddingSpace"]>[0]) {
-    const space = await stat(dbPath).then((info) => info.isDirectory(), isMissing) ? await store.embeddingSpace(upgrade) : undefined;
-    return space && preset(space.model);
+    const exists = remote ? true : await stat(dbPath).then((info) => info.isDirectory(), isMissing);
+    const space = exists ? await store.embeddingSpace(upgrade) : undefined;
+    if (!space) return undefined;
+    const match = preset(space.model);
+    if (match.dimensions !== space.dimensions) throw new Error(`Smart Mem database uses ${space.model} with ${space.dimensions} dimensions; this version expects ${match.dimensions}`);
+    return match;
   }
 
   async function openActivePreset(ctx: ExtensionContext, signal?: AbortSignal) {
@@ -201,19 +229,42 @@ export default function smartMemory(pi: ExtensionAPI): void {
       return worker.embed(model, embeddingDevice(model, settings.device), text, { query });
     }, signal);
   }
-  const sessionSearch = sessionSearchTool(getArchive, () => activeContext?.sessionManager.getSessionFile());
+  const sessionSearch = sessionSearchTool(getTranscripts, () => activeContext?.sessionManager.getSessionFile());
   const tools = [...memoryTools(getStore, getArchive, embed), sessionSearch];
   const reviewTools = tools.filter(({ name }) => name !== toolNames.skillSave && name !== toolNames.skillRemove);
   registerTools(pi, main ? tools : reviewTools);
 
   async function bindProject(ctx: ExtensionContext) {
-    try { project = await resolveProject(ctx.cwd, dbPath); }
+    try { project = await resolveProject(ctx.cwd, target); }
     catch (error) {
       project = undefined;
       reportError(ctx, error);
     }
-    store = new MemoryStore(project, dbPath);
-    archive = new Archive(dbPath, project);
+    store = new MemoryStore(project, target);
+    archive = new Archive(target, project, dbPath);
+  }
+
+  async function openTarget() {
+    const url = (await file.read()).sharedDatabase;
+    remote = url ? new RemoteDatabase(url, () => readSharedCredentials(directory)) : undefined;
+    target = remote ?? dbPath;
+    project = undefined;
+    store = new MemoryStore(project, target);
+    archive = new Archive(target, project, dbPath);
+  }
+
+  async function reconnectShared(ctx: ExtensionContext) {
+    try { activePreset = await openActivePreset(ctx); }
+    catch (error) {
+      remoteFailure = error instanceof Error ? error.message : String(error);
+      return;
+    }
+    remoteFailure = undefined;
+    panel.setActive(!!activePreset);
+    if (!activePreset) return;
+    await bindProject(ctx);
+    await refreshCounts(ctx);
+    notify(ctx, "Smart Mem shared database connected");
   }
 
   async function prepareSetup(ctx: ExtensionContext, current: ModelPreset | undefined, signal: AbortSignal) {
@@ -226,9 +277,10 @@ export default function smartMemory(pi: ExtensionAPI): void {
     }
     if (!next || next === enableWindowsGpu) return;
     const rebuild = !!current && current.model !== next.model;
+    if (rebuild) store.exclusive("Changing the embedding model");
     const confirm = rebuild
       ? "Existing embeddings will be regenerated. Coordinate other Pi sessions before continuing. The old model stays active if the rebuild fails."
-      : `Download ${next.model} (${next.size}) if needed and initialize local storage?`;
+      : `Download ${next.model} (${next.size}) if needed and initialize ${remote ? "the shared database" : "local storage"}?`;
     if (!await ctx.ui.confirm(rebuild ? "Rebuild the memory index?" : current ? "Verify Smart Mem model?" : "Initialize Smart Mem?", confirm)) return;
     const title = rebuild ? "Rebuilding Smart Mem index" : "Setting up Smart Mem";
     const run = (report: Progress, signal: AbortSignal) => embeddings.run(async (worker) => {
@@ -417,6 +469,9 @@ export default function smartMemory(pi: ExtensionAPI): void {
     activeContext = ctx;
     activePreset = undefined;
     lockProblem = undefined;
+    remoteFailure = undefined;
+    offlineWarned = false;
+    transcriptsReady = false;
     if (hasPanel(ctx)) panel.mount(ctx.ui, false);
     try { await checkFileLockBackend(); }
     catch (error) {
@@ -424,16 +479,28 @@ export default function smartMemory(pi: ExtensionAPI): void {
       if (main && ctx.hasUI) present(ctx, lockProblem, "warning");
       return;
     }
+    try {
+      await remote?.close();
+      await openTarget();
+      if (remote) {
+        await initializeTranscripts(dbPath);
+        transcriptsReady = true;
+      }
+    } catch (error) { reportError(ctx, error); }
     try { activePreset = await openActivePreset(ctx); }
-    catch (error) { reportError(ctx, error); return; }
+    catch (error) {
+      if (!remote) { reportError(ctx, error); return; }
+      remoteFailure = error instanceof Error ? error.message : String(error);
+      if (main && ctx.hasUI) warnOffline(ctx, remoteFailure);
+    }
     panel.setActive(!!activePreset);
     if (activePreset) {
       await bindProject(ctx);
       await refreshCounts(ctx);
     }
-    void log.write("session.start", { mode: ctx.mode, configured: !!activePreset, model: activePreset?.model, project });
+    void log.write("session.start", { mode: ctx.mode, configured: !!activePreset, model: activePreset?.model, project, shared: !!remote });
     initial = ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === initialType);
-    if (!activePreset && main && ctx.hasUI) notify(ctx, `Smart Mem is not set up. Run /${commands.setup} to set it up.`, "warning");
+    if (!activePreset && !remoteFailure && main && ctx.hasUI) notify(ctx, `Smart Mem is not set up. Run /${commands.setup} to set it up.`, "warning");
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
@@ -444,8 +511,16 @@ export default function smartMemory(pi: ExtensionAPI): void {
     }
     const settings = await file.read();
     debugDatabaseQueries = settings.debugLogging;
+    if (remoteFailure) await reconnectShared(ctx);
     if (!activePreset) return;
-    const pins = await archive.pins();
+    let pins: string[] = [];
+    if (!memoryPaused(ctx)) {
+      try { pins = await archive.pins(); }
+      catch (error) {
+        if (!remote) throw error;
+        warnOffline(ctx, error);
+      }
+    }
     const active = new Set(pi.getActiveTools());
     const memoryExposed = tools.some(({ name }) => active.has(name));
     const guidance = memoryExposed ? [prompt(settings, "precedence"), prompt(settings, "recall"), prompt(settings, "write")] : [];
@@ -474,10 +549,11 @@ export default function smartMemory(pi: ExtensionAPI): void {
     panel.dispose();
     toolActivity.clear();
     try {
-      if (main && activePreset && event.reason !== "reload") await indexCurrent(ctx);
+      if (main && (activePreset || transcriptsReady) && event.reason !== "reload") await indexCurrent(ctx);
     } catch (error) { reportError(ctx, error); }
     finally {
       embeddings.close();
+      await remote?.close();
       if (!lockProblem) await log.write("session.shutdown", { reason: event.reason });
     }
   });
@@ -517,12 +593,14 @@ export default function smartMemory(pi: ExtensionAPI): void {
   let databaseToolRegistered = false;
   function setDatabaseAccess(mode: DatabaseAccessMode) {
     if (mode !== "Disabled") {
+      if (remote) throw new Error(sharedAccessReason);
       getStore();
       if (!databaseToolRegistered) {
         registerTools(pi, [operation(toolNames.databaseQuery, databaseQueryDescription,
           Type.Object({ query: Type.String({ minLength: 1 }) }), async ({ query }, signal) => {
             const mode = databaseAccess;
             if (mode === "Disabled") throw new Error("Smart Mem database access is disabled for this session");
+            if (remote) throw new Error(sharedAccessReason);
             getStore();
             return { value: await queryDatabase(dbPath, mode, query, signal) };
           })], false);
@@ -552,7 +630,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     if (!activePreset) return;
     turns++;
     if (event.message.role === "assistant") calls += event.message.content.filter((part) => part.type === "toolCall").length;
-    if (initial || initialPending || ctx.signal?.aborted) return;
+    if (initial || initialPending || ctx.signal?.aborted || memoryPaused(ctx)) return;
     const entries = [];
     try {
       const settings = await file.read();
@@ -574,13 +652,13 @@ export default function smartMemory(pi: ExtensionAPI): void {
   });
 
   pi.on("session_before_compact", async (_event, ctx) => {
-    if (!activePreset || ctx.sessionManager.getBranch().filter((entry) => entry.type === "message" && entry.message.role === "user").length < 6) return;
+    if (!activePreset || memoryPaused(ctx) || ctx.sessionManager.getBranch().filter((entry) => entry.type === "message" && entry.message.role === "user").length < 6) return;
     try { queueReview(ctx, await file.read(), "flush", withActiveContext(projected(ctx))); }
     catch (error) { reportError(ctx, error); }
   });
   pi.on("session_compact", async (_event, ctx) => {
     lastContext = undefined;
-    if (!activePreset || !ctx.sessionManager.getEntries().some((e) => e.type === "custom_message" && e.customType === injectedType)) return;
+    if (!activePreset || memoryPaused(ctx) || !ctx.sessionManager.getEntries().some((e) => e.type === "custom_message" && e.customType === injectedType)) return;
     try {
       const settings = await file.read();
       const messages = projected(ctx);
@@ -593,10 +671,11 @@ export default function smartMemory(pi: ExtensionAPI): void {
     } catch (error) { reportError(ctx, error); }
   });
   pi.on("agent_settled", async (event, ctx) => {
-    if (!activePreset) return;
+    if (!activePreset && !transcriptsReady) return;
     try {
       if (deferredImportIndex) deferredImportIndex.pending = true;
       else await indexCurrent(ctx).catch((error) => reportError(ctx, error));
+      if (!activePreset || memoryPaused(ctx)) return;
       const settings = await file.read();
       const due = !event.aborted && (turns >= settings.periodicTurns || calls >= settings.periodicCalls);
       if (pending.length || due) {
@@ -653,6 +732,8 @@ export default function smartMemory(pi: ExtensionAPI): void {
       try {
         await openSettings(ctx, file, [...reviewTools.map(({ name }) => name), toolNames.reinforceMemory], {
           model: () => activePreset, databaseAccess: () => databaseAccess, setDatabaseAccess,
+          databaseAccessBlocked: () => remote ? sharedAccessReason : undefined,
+          sharedDatabase: () => configureSharedDatabase(ctx, file, directory),
           setup: () => setup(ctx), device: (device) => setDevice(ctx, device),
           listPins: () => getArchive().listPins(),
           removePin: async (pin) => {
@@ -664,13 +745,13 @@ export default function smartMemory(pi: ExtensionAPI): void {
             notify(ctx, `Removed ${pin.scope} pin`);
           },
           backfill: async () => {
-            const a = getArchive();
+            const a = getTranscripts();
             const count = await progress(ctx, "Backfilling past Pi conversations", (log) => a.backfill(join(getAgentDir(), "sessions"), log));
             notify(ctx, `Indexed ${count} Pi sessions`);
           },
           prune: async () => {
             if (!await ctx.ui.confirm("Clear transcript index?", "Original Pi transcripts will not be changed.")) return;
-            await getArchive().prune();
+            await getTranscripts().prune();
             notify(ctx, "Transcript index cleared");
           },
         });
@@ -684,6 +765,8 @@ export default function smartMemory(pi: ExtensionAPI): void {
       const noticeMs = 60_000;
       if (argument && argument !== "force") { reportError(ctx, new Error(`Use /${commands.migrateHermes} [force]`), noticeMs); return; }
       const force = argument === "force";
+      try { if (force) store.exclusive("Forced Hermes import"); }
+      catch (error) { reportError(ctx, error, noticeMs); return; }
       const background = ctx.mode === "tui" && !force;
       await runManualJob(ctx, background ? "background" : "foreground", async (signal) => {
         const readSource = () => readHermesSource(getAgentDir(), ctx.cwd);
@@ -712,7 +795,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
                 notify(ctx, warning, "warning", warning, noticeMs);
               }
               const source = sourceForSetup ?? await readSource();
-              const result = await migrateHermes({ source, dbPath, force, signal, embed: (text) => embed(text, false, signal), progress: (message) => {
+              const result = await migrateHermes({ source, dbPath: target, force, signal, embed: (text) => embed(text, false, signal), progress: (message) => {
                 if (background) void log.write("operation.progress", { title, message });
                 report(message);
               } });

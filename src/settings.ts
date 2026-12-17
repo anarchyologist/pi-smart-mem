@@ -12,6 +12,7 @@ import type { Pin } from "./archive.ts";
 import { databaseAccessModes, type DatabaseAccessMode } from "./database-access.ts";
 import { explicit, negative, normalizePhrase, strong, weak } from "./trigger-phrases.ts";
 import { currentToolName, toolNames } from "./memory-tools.ts";
+import { parseSharedDatabaseUrl, sharedDatabaseLabel } from "./shared-database.ts";
 
 export const minConsolidationSavings = { characters: 30, percent: 5 } as const;
 
@@ -61,6 +62,7 @@ export const defaults = {
   reviewModel: undefined as { provider: string; id: string } | undefined,
   reviewReasoning: undefined as ModelThinkingLevel | undefined,
   reviewTools: defaultReviewTools, prompts: {} as Partial<Record<PromptKey, string>>,
+  sharedDatabase: undefined as string | undefined,
 };
 export type Settings = typeof defaults;
 export const prompt = (s: Settings, key: PromptKey) => s.prompts[key] ?? prompts[key];
@@ -82,6 +84,10 @@ export class SettingsFile {
     }
     if (result.device !== "cpu" && result.device !== "cuda") throw new Error("Invalid Smart Mem device");
     if (typeof result.debugLogging !== "boolean") throw new Error("Invalid Smart Mem setting: debugLogging");
+    if (result.sharedDatabase !== undefined) {
+      try { parseSharedDatabaseUrl(result.sharedDatabase); }
+      catch { throw new Error("Invalid Smart Mem setting: sharedDatabase"); }
+    }
     return result;
   }
   async update(change: Partial<Settings>): Promise<void> {
@@ -165,10 +171,11 @@ export type SettingsActions = {
   setup: () => Promise<boolean>; device: (device: Device) => Promise<void>;
   backfill: () => Promise<void>; prune: () => Promise<void>;
   databaseAccess: () => DatabaseAccessMode; setDatabaseAccess: (mode: DatabaseAccessMode) => void;
+  databaseAccessBlocked: () => string | undefined; sharedDatabase: () => Promise<void>;
   listPins: () => Promise<Pin[]>; removePin: (pin: Pin) => Promise<void>;
 };
 
-async function settingsMenu(ctx: ExtensionContext, settings: Settings, modelName: string, databaseAccess: DatabaseAccessMode) {
+async function settingsMenu(ctx: ExtensionContext, settings: Settings, modelName: string, databaseAccess: string) {
   const labels = [
     ["Embedding model", modelName], ["Embedding device", embeddingDeviceLabel(settings.device)],
     ["Review model", settings.reviewModel ? `${settings.reviewModel.provider}/${settings.reviewModel.id}` : "Inherit"],
@@ -176,6 +183,7 @@ async function settingsMenu(ctx: ExtensionContext, settings: Settings, modelName
     ["Trigger phrases", "Edit"], ["Thresholds", "Edit"], ["Automatic linking", settings.autoLink ? "On" : "Off"],
     ["Model prompts", "Edit"], ["Transcript index", "Manage"], ["Debug logging", settings.debugLogging ? "ON" : "OFF"],
     ["Database access (this session)", databaseAccess], ["Pins", "Manage"],
+    ["Shared database", sharedDatabaseLabel(settings.sharedDatabase)],
   ];
   if (ctx.mode !== "tui") {
     const options = labels.map(([label, value]) => `${label}: ${value}`);
@@ -225,7 +233,8 @@ export async function openSettings(ctx: ExtensionContext, file: SettingsFile, re
     const saved = await file.read();
     const s = { ...saved, reviewTools: saved.reviewTools.filter((name) => reviewTools.includes(name)) };
     const model = actions.model();
-    const choice = await settingsMenu(ctx, { ...s, device: embeddingDevice(model, s.device) }, model?.model ?? "Not set up", actions.databaseAccess());
+    const blocked = actions.databaseAccessBlocked();
+    const choice = await settingsMenu(ctx, { ...s, device: embeddingDevice(model, s.device) }, model?.model ?? "Not set up", blocked ? "Unavailable" : actions.databaseAccess());
     if (choice === undefined) return;
     switch (choice) {
       case 0:
@@ -309,6 +318,10 @@ export async function openSettings(ctx: ExtensionContext, file: SettingsFile, re
         break;
       }
       case 11: {
+        if (blocked) {
+          ctx.ui.notify(blocked, "info");
+          break;
+        }
         const selected = await ctx.ui.select("Database access for this session (raw queries across projects)", [...databaseAccessModes]);
         const mode = databaseAccessModes.find((mode) => mode === selected);
         if (mode) actions.setDatabaseAccess(mode);
@@ -335,6 +348,9 @@ export async function openSettings(ctx: ExtensionContext, file: SettingsFile, re
         if (pin && await ctx.ui.confirm(`Remove ${scope} pin?`, pin.text)) await actions.removePin(pin);
         break;
       }
+      case 13:
+        await actions.sharedDatabase();
+        break;
     }
   }
 }

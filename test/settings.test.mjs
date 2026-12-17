@@ -91,7 +91,7 @@ test("Exclude lists active and excluded phrases and applies only saved toggles",
         if (next !== undefined) assert.ok(options.includes(next), `${title}: missing ${next}`);
         return next;
       },
-    } }, file, [], { model: () => undefined, databaseAccess: () => "Disabled" });
+    } }, file, [], { model: () => undefined, databaseAccess: () => "Disabled", databaseAccessBlocked: () => undefined });
     assert.equal(answers.length, 0);
   }
 
