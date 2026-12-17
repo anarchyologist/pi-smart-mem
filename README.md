@@ -202,7 +202,7 @@ Run both passes together, or use `/psm-cleanup-conflicts guidance-only` or `/psm
 
 #### Direct database access
 
-For a maintenance task the built-in commands don't cover, give Pi direct access to the Smart Mem database through `/psm-settings` → **Database access (this session)**. Choose **Read-only** to inspect data or **Read-write** if the task needs changes. Access is off by default and applies only to the current session.
+For a maintenance task the built-in commands don't cover, give Pi direct access to the Smart Mem database through `/psm-settings` → **Database access (this session)**. It isn't available with a [shared database](#shared-database-across-machines). Choose **Read-only** to inspect data or **Read-write** if the task needs changes. Access is off by default and applies only to the current session.
 
 > <br>
 >
@@ -230,6 +230,59 @@ Search covers indexed conversations across projects by default and leaves out th
 
 Smart Mem indexes new conversations during normal use. To include older Pi chats, open `/psm-settings` → **Transcript index** → **Backfill Pi sessions**. You can also clear the search index from that menu without deleting the original transcripts.
 
+## Shared database across machines
+
+By default each machine keeps its own memories. To share them, run one SurrealDB server and point every machine at it from `/psm-settings` → **Shared database**. Memories, links, pins, skills and project mappings then live on the server. The transcript index stays on each machine, so session search keeps working offline.
+
+### Set up the server
+
+The server must run the same SurrealDB major version as Smart Mem's embedded engine (currently 4.x). Smart Mem refuses to connect to a different major version.
+
+1. Start SurrealDB with persistent storage, reachable only from your machines. Put the storage path before any `--deny-*` options, or SurrealDB may read the path as an option value and run in memory:
+
+   ```sh
+   SURREAL_USER=root SURREAL_PASS='<root password>' surreal start --bind 100.64.0.10:8000 surrealkv:///var/lib/smart-mem
+   ```
+
+2. Once, create the namespace and a namespace owner for Smart Mem:
+
+   ```sql
+   DEFINE NAMESPACE IF NOT EXISTS smart_mem;
+   USE NS smart_mem;
+   DEFINE USER psm ON NAMESPACE PASSWORD '<client password>' ROLES OWNER;
+   ```
+
+   Smart Mem creates the `memory` database and its tables on first use. Every machine signs in as that user.
+
+Use `ws://` only on a private, encrypted network such as Tailscale or WireGuard. Anywhere else, put the server behind TLS and use `wss://`. Don't expose the server to the internet.
+
+### Connect each machine
+
+Open `/psm-settings` → **Shared database** → **Use a shared server**, then enter the URL (for example `ws://memory-server:8000`), the namespace username and the password. Smart Mem tests the connection before saving. The URL goes in `settings.json`; the username and password go in `shared-database-credentials.json` next to it, readable only by you. Run `/reload` to switch the session.
+
+Every machine must use the same embedding model, since the server keeps one vector index. To go back to the local store, choose **Use the local database** and run `/reload`; memories saved on the server stay there.
+
+With a shared server:
+
+- **If the server is unreachable,** Pi still starts and session search still works. Smart Mem warns once, pauses pins, recall, background reviews and linking, and memory tools return an error. It retries on later prompts. Nothing is written to the local store in the meantime.
+- **Direct database access is off,** since that feature relies on the embedded engine's permissions.
+- **Destructive operations are blocked:** changing the embedding model, rebuilding the store and forced Hermes imports would affect every machine.
+
+### Move existing memories to the server
+
+Smart Mem doesn't copy or merge stores. To start the server from one machine's memories, close Pi on that machine, export its store without the transcript index, and import the file into the empty server database:
+
+```sh
+surreal export --endpoint surrealkv://$HOME/.pi/agent/pi-smart-mem/db \
+  --namespace smart_mem --database memory --accesses=false \
+  --tables-exclude smart_transcript,smart_db_access smart-mem.surql
+surreal import --endpoint http://memory-server:8000 --auth-level namespace \
+  --username psm --password '<client password>' \
+  --namespace smart_mem --database memory smart-mem.surql
+```
+
+`surreal import` needs the server's `http://` (or `https://`) address. The export contains memory text in plain form, so delete it when you're done.
+
 ## Storage and logs
 
 Smart Mem keeps its files in `~/.pi/agent/pi-smart-mem/` by default. If you set `PI_CODING_AGENT_DIR`, look for `pi-smart-mem/` inside that directory instead.
@@ -238,7 +291,8 @@ Smart Mem keeps its files in `~/.pi/agent/pi-smart-mem/` by default. If you set 
 | --- | --- |
 | `db/` | Embedded SurrealDB database: memories, graph links, pins, skills, and the searchable transcript index. Original Pi transcripts stay in Pi's `sessions/` directory. |
 | `models/` | Downloaded embedding models used for local inference. |
-| `settings.json` | Smart Mem settings, including your prompt overrides. |
+| `settings.json` | Smart Mem settings, including your prompt overrides and any shared database URL. |
+| `shared-database-credentials.json` | Username and password for a shared database, if you set one. Readable only by you. |
 | `smart-mem.log` | Activity, review outcomes, and errors. |
 
 If you're tuning a prompt, turn on `/psm-settings` → **Debug logging** and run the relevant maintenance command again. For manual linking, consolidation, reclassification, and conflict cleanup, the log shows what the model evaluated and how it responded. Read it yourself or ask Pi to assess whether the decisions match what you intended. Debug logs can contain memory text and standing instructions, so review them before sharing.
