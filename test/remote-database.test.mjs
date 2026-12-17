@@ -35,7 +35,7 @@ function harness(connect = async () => fakeClient(), options = {}) {
 
 const assertSafe = (error, pattern) => {
   assert.match(error.message, pattern);
-  for (const secret of [url, credentials.username, credentials.password]) assert.ok(!String(error).includes(secret), `leaked ${secret}`);
+  for (const secret of [url, credentials.password]) assert.ok(!String(error).includes(secret), `leaked ${secret}`);
   assert.equal(error.cause, undefined);
   return true;
 };
@@ -87,8 +87,8 @@ test("remote failures are sanitized: credentials, unreachable servers, versions 
   });
   await t.test("query errors keep their meaning without secrets", async () => {
     const { remote } = harness();
-    await assert.rejects(remote.run(async () => { throw new Error(`Thrown: ${credentials.username} at ${url} changed`, { cause: credentials }); }),
-      (error) => assertSafe(error, /^Thrown: \[redacted\] at \[redacted\] changed$/));
+    await assert.rejects(remote.run(async () => { throw new Error(`Thrown: ${credentials.password} at ${url} changed for /psm-user-guide`, { cause: credentials }); }),
+      (error) => assertSafe(error, /^Thrown: \[redacted\] at \[redacted\] changed for \/psm-user-guide$/));
   });
   await t.test("query deadline", async () => {
     const { remote, calls } = harness(undefined, { queryTimeoutMs: 1234 });
@@ -122,4 +122,21 @@ test("remote actions rerun only on retryable conflicts, boundedly, and stop on a
   const pending = remote.run(() => new Promise(() => {}), controller.signal);
   controller.abort(new Error("stop"));
   await assert.rejects(pending, /^Error: stop$/);
+});
+
+test("timeouts, lost logins and wrapped connection errors drop the client so the next call reconnects", async () => {
+  const failures = {
+    timeout: () => new DOMException("The operation timed out.", "TimeoutError"),
+    login: () => new NotAllowedError({ kind: "NotAllowed", message: "Anonymous access not allowed" }),
+    wrapped: () => { const lost = new Error("closed"); lost.name = "CallTerminatedError"; return new Error("Smart Mem database migration 4 → 5 failed", { cause: lost }); },
+  };
+  for (const [name, failure] of Object.entries(failures)) {
+    const clients = [];
+    const { remote, calls } = harness(async () => { const client = fakeClient(); clients.push(client); return client; });
+    await assert.rejects(remote.run(async () => { throw failure(); }), (error) => assertSafe(error, /./));
+    await delay(0);
+    assert.ok(clients[0].closed, name);
+    assert.equal(await remote.run(async () => "ok"), "ok");
+    assert.equal(calls.length, 2, name);
+  }
 });

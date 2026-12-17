@@ -33,9 +33,13 @@ export async function connectSurreal({ url, credentials, signal, queryTimeoutMs 
   const close = () => void db.close().catch(() => {});
   signal.addEventListener("abort", close, { once: true });
   try {
-    // No SDK reconnect loop: the next call reconnects after a drop.
-    await db.connect(url, { reconnect: false, requestTimeout: queryTimeoutMs });
-    await db.signin({ namespace: databaseNamespace, username: credentials.username, password: credentials.password });
+    // No SDK reconnect loop: the next call reconnects after a drop. Credentials go to
+    // connect so the SDK can renew the session token; a one-off signin expires.
+    // The database is selected separately because it may not exist before setup.
+    await db.connect(url, {
+      reconnect: false, requestTimeout: queryTimeoutMs,
+      authentication: () => ({ namespace: databaseNamespace, username: credentials.username, password: credentials.password }),
+    });
     await db.use({ namespace: databaseNamespace, database: databaseName });
     signal.throwIfAborted();
     return db;
@@ -66,7 +70,7 @@ export class RemoteDatabase {
   #problem?: SharedDatabaseError;
   #closed = false;
 
-  constructor(url: string, credentials: () => Promise<RemoteCredentials>, { connect = connectSurreal, connectTimeoutMs = 10_000, queryTimeoutMs = 30_000 }: Options = {}) {
+  constructor(url: string, credentials: () => Promise<RemoteCredentials>, { connect = connectSurreal, connectTimeoutMs = 3_000, queryTimeoutMs = 30_000 }: Options = {}) {
     this.#url = url;
     this.#credentials = credentials;
     this.#connect = connect;
@@ -129,7 +133,8 @@ export class RemoteDatabase {
     catch (error) {
       throw error instanceof SharedDatabaseError ? error : new SharedDatabaseError("Cannot read Smart Mem shared database credentials");
     }
-    this.#secrets = [credentials.password, credentials.username, this.#url].filter(Boolean).sort((a, b) => b.length - a.length);
+    // The username is an identifier, often a common word, so it is not redacted.
+    this.#secrets = [credentials.password, this.#url].filter(Boolean).sort((a, b) => b.length - a.length);
     const pending = this.#connect({ url: this.#url, credentials, signal: deadline, queryTimeoutMs: this.#queryTimeoutMs });
     let db: Surreal;
     try { db = await abortable(pending, deadline); }
@@ -159,13 +164,19 @@ export class RemoteDatabase {
 
   #sanitize(error: unknown, db: Surreal): Error {
     if (error instanceof SharedDatabaseError) return error;
-    if (error instanceof DOMException && error.name === "TimeoutError") {
+    // Callers may wrap the SDK error, as schema migrations do.
+    const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+    // A silent socket, say after the laptop slept, would otherwise cost the full deadline on every call.
+    if (cause instanceof DOMException && cause.name === "TimeoutError") {
+      void this.#drop(db);
       return new SharedDatabaseError(`Smart Mem shared database query timed out after ${this.#queryTimeoutMs / 1000}s`);
     }
-    if (error instanceof Error && connectionErrors.has(error.name)) {
+    if (cause instanceof Error && connectionErrors.has(cause.name)) {
       void this.#drop(db);
       return new SharedDatabaseError("Smart Mem shared database connection was lost");
     }
+    // A session that lost its login, or a changed password, recovers on the next call.
+    if (cause instanceof NotAllowedError) void this.#drop(db);
     // Query errors keep their message, minus anything that could identify the server or account.
     let message = error instanceof Error ? error.message : String(error);
     for (const secret of this.#secrets) message = message.replaceAll(secret, "[redacted]");

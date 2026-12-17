@@ -16,7 +16,7 @@ export async function freePort() {
   return port;
 }
 
-export async function startServer(port, credentials = { username: "psm_test", password: randomBytes(12).toString("hex") }) {
+export async function startServer(port, credentials = { username: "psm_test", password: randomBytes(12).toString("hex") }, { tokenDuration = "1h" } = {}) {
   const root = randomBytes(12).toString("hex");
   const child = spawn(surrealBin, ["start", "--bind", `127.0.0.1:${port}`, "--log", "warn", "memory"], {
     stdio: "ignore", env: { ...process.env, SURREAL_USER: "root", SURREAL_PASS: root },
@@ -35,7 +35,7 @@ export async function startServer(port, credentials = { username: "psm_test", pa
     try {
       await db.signin({ username: "root", password: root });
       await db.query(`DEFINE NAMESPACE IF NOT EXISTS smart_mem; USE NS smart_mem;
-        DEFINE USER OVERWRITE ${credentials.username} ON NAMESPACE PASSWORD '${credentials.password}' ROLES OWNER;`);
+        DEFINE USER OVERWRITE ${credentials.username} ON NAMESPACE PASSWORD '${credentials.password}' ROLES OWNER DURATION FOR TOKEN ${tokenDuration}, FOR SESSION NONE;`);
       break;
     } finally { await db.close().catch(() => {}); }
   }

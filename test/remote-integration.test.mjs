@@ -147,3 +147,15 @@ test("a server stopped mid-session fails calls clearly, backs off, and reconnect
   assert.equal(await store.embeddingSpace(), undefined);
   assert.equal(remote.problem, undefined);
 });
+
+test("a kept connection renews its login when the session token expires", { skip: bin ? false : "needs PSM_TEST_SURREAL_BIN" }, async (t) => {
+  const instance = await startServer(await freePort(), undefined, { tokenDuration: "2s" });
+  t.after(() => instance.stop());
+  const [remote] = await clients(t, 1, instance);
+  const store = new MemoryStore(undefined, remote);
+  await store.initialize(space);
+  await delay(3_000);
+  assert.deepEqual(await store.embeddingSpace(), space);
+  await delay(3_000);
+  assert.deepEqual(await store.embeddingSpace(), space);
+});
