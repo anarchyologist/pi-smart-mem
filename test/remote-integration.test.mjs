@@ -5,61 +5,24 @@
 //   existing server with a namespace OWNER user (all but the server-stop test).
 // Each test uses its own database in the smart_mem namespace and removes it.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { Surreal } from "surrealdb";
 import { Archive, initializeTranscripts } from "../src/archive.ts";
 import { withDatabase } from "../src/database.ts";
 import { MemoryStore } from "../src/memory-store.ts";
 import { resolveProject } from "../src/project.ts";
 import { connectSurreal, RemoteDatabase } from "../src/remote-database.ts";
+import { freePort, startServer, surrealBin as bin } from "./surreal-server.mjs";
 
-const { PSM_TEST_SURREAL_BIN: bin, PSM_TEST_SURREAL_URL, PSM_TEST_SURREAL_USER, PSM_TEST_SURREAL_PASS } = process.env;
+const { PSM_TEST_SURREAL_URL, PSM_TEST_SURREAL_USER, PSM_TEST_SURREAL_PASS } = process.env;
 const external = PSM_TEST_SURREAL_URL && PSM_TEST_SURREAL_USER && PSM_TEST_SURREAL_PASS;
 const skip = bin || external ? false : "set PSM_TEST_SURREAL_BIN, or PSM_TEST_SURREAL_URL with _USER and _PASS";
 const space = { model: "fixture", dimensions: 3 };
 const embedding = { model: space.model, values: [1, 0, 0] };
-
-async function freePort() {
-  const server = createServer();
-  await once(server.listen(0, "127.0.0.1"), "listening");
-  const { port } = server.address();
-  await new Promise((resolve) => server.close(resolve));
-  return port;
-}
-
-async function startServer(port, credentials = { username: "psm_test", password: randomBytes(12).toString("hex") }) {
-  const root = randomBytes(12).toString("hex");
-  const child = spawn(bin, ["start", "--bind", `127.0.0.1:${port}`, "--log", "warn", "memory"], {
-    stdio: "ignore", env: { ...process.env, SURREAL_USER: "root", SURREAL_PASS: root },
-  });
-  const url = `ws://127.0.0.1:${port}`;
-  for (let attempt = 0; ; attempt++) {
-    const db = new Surreal();
-    try {
-      await db.connect(url, { reconnect: false });
-    } catch (error) {
-      await db.close().catch(() => {});
-      if (attempt > 100) { child.kill(); throw error; }
-      await delay(100);
-      continue;
-    }
-    try {
-      await db.signin({ username: "root", password: root });
-      await db.query(`DEFINE NAMESPACE IF NOT EXISTS smart_mem; USE NS smart_mem;
-        DEFINE USER OVERWRITE ${credentials.username} ON NAMESPACE PASSWORD '${credentials.password}' ROLES OWNER;`);
-      break;
-    } finally { await db.close().catch(() => {}); }
-  }
-  return { url, credentials, stop: async () => { child.kill(); await once(child, "exit").catch(() => {}); } };
-}
 
 let shared;
 async function server() {

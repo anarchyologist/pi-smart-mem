@@ -19,7 +19,9 @@ import { createWorkerServer, openWorkerEndpoint } from "../src/embedding-endpoin
 import { withFileLock } from "../src/file-lock.ts";
 import { MemoryStore } from "../src/memory-store.ts";
 import { resolveProject } from "../src/project.ts";
+import { RemoteDatabase } from "../src/remote-database.ts";
 import { prompts, SettingsFile } from "../src/settings.ts";
+import { freePort, startServer, surrealBin } from "./surreal-server.mjs";
 
 const hermesNames = ["memory_add", "memory_replace", "memory_remove", "session_search", "memory_search"];
 
@@ -2021,5 +2023,38 @@ test("an unreachable shared database keeps Pi and transcript search working with
   assert.ok(alerts.some(([message]) => message.startsWith("Database access is unavailable with a shared database")));
   const log = await readFile(join(directory, "smart-mem.log"), "utf8");
   assert.doesNotMatch(log, new RegExp(`${password}|ws://`));
+  assert.deepEqual(errors, []);
+});
+
+test("with a shared server, Pi reads pins and saves skills remotely while transcripts stay local", { skip: surrealBin ? false : "needs PSM_TEST_SURREAL_BIN" }, async (t) => {
+  const server = await startServer(await freePort());
+  t.after(() => server.stop());
+  const remote = new RemoteDatabase(server.url, async () => server.credentials);
+  t.after(() => remote.close());
+  const { model, dimensions } = models[0];
+  await new MemoryStore(undefined, remote).initialize({ model, dimensions });
+  const unusedTranscripts = join(tmpdir(), "smart-mem-unused-transcripts");
+  await new Archive(remote, undefined, unusedTranscripts).pin("global", "Shared pin fixture");
+  const { session, faux, directory, cwd, alerts, errors } = await fixture(t, { setup: true, beforeBind: async (root) => {
+    const smartMem = join(root, "agent", "pi-smart-mem");
+    await new SettingsFile(smartMem).update({ sharedDatabase: server.url });
+    await writeFile(join(smartMem, "shared-database-credentials.json"), JSON.stringify(server.credentials), { mode: 0o600 });
+  } });
+  assert.deepEqual(alerts, []);
+  faux.setResponses([
+    ({ messages }) => {
+      assert.match(getCurrentSystemPrompt(messages), /Shared pin fixture/);
+      return fauxAssistantMessage(fauxToolCall("psm_skill_save", { scope: "project", name: "Shared fixture", description: "Shared skill", text: "Saved remotely" }));
+    },
+    fauxAssistantMessage("Saved the shared skill beacon"),
+  ]);
+  await session.prompt("Save the shared skill beacon");
+  const project = (await readFile(join(cwd, ".pi", "smart-mem-id"), "utf8")).trim();
+  assert.deepEqual((await new Archive(remote, project, unusedTranscripts).searchSkills("Shared")).map(({ name }) => name), ["Shared fixture"]);
+  const dbPath = join(directory, "db");
+  await waitFor(async () => (await new Archive(dbPath).searchTranscripts("beacon")).length > 0, "the local transcript index");
+  await assert.rejects(withDatabase(dbPath, false, (db) => db.query("SELECT * FROM mem_config").collect()), /mem_config/);
+  assert.deepEqual(await remote.run((db) => db.query("SELECT VALUE id FROM smart_transcript").collect()), [[]]);
+  assert.deepEqual(alerts.filter(([, level]) => level !== "info"), []);
   assert.deepEqual(errors, []);
 });
