@@ -988,7 +988,7 @@ test("Pins settings show scoped pins and only remove confirmed pins from future 
   assert.ok(afterProjectRemoval.includes(globalText));
 
   await manage("Global", true, globalText);
-  assert.ok(!(await archive.pins()).includes("Never stored locally"));
+  assert.deepEqual(await archive.pins(), []);
   assert.match(counts(), /Global: 1 mem · 0 skills · 0 pins/);
   assert.ok(!(await inspect()).includes(globalText));
   assert.deepEqual(await other.pins(), ["Unrelated pin"]);
@@ -2096,5 +2096,7 @@ test("an unreadable database setting opens no store instead of falling back to t
   assert.equal(refused(), 1);
   await session.prompt("/psm-pin global Never stored locally");
   assert.equal(refused(), 2);
+  await session.prompt("/psm-setup");
+  assert.equal(refused(), 3);
   assert.ok(!(await archive.pins()).includes("Never stored locally"));
 });

@@ -21,7 +21,7 @@ import { MemoryPanel, memoryPanelShortcut, type Activity, type Level } from "./s
 import { MemoryStore, type Scope } from "./src/memory-store.ts";
 import { lookupNames, memoryTools, operation, registerTools, sessionSearchTool, toolNames } from "./src/memory-tools.ts";
 import { resolveProject } from "./src/project.ts";
-import { RemoteDatabase } from "./src/remote-database.ts";
+import { abortable, RemoteDatabase } from "./src/remote-database.ts";
 import { detectTrigger, injectionText, newReport, reviewTask, reviewTitle, runModel, type ModelContext, type RunReport, type Trigger, type UserTrigger } from "./src/review.ts";
 import { reviewEvidence } from "./src/review-evidence.ts";
 import { chooseEmbeddingModel, enableWindowsGpu, openSettings, prompt, SettingsFile, type Settings } from "./src/settings.ts";
@@ -190,6 +190,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     return match;
   }
   async function readActivePreset(upgrade?: Parameters<MemoryStore["embeddingSpace"]>[0]) {
+    if (targetProblem) throw new Error(targetProblem);
     const exists = remote ? true : await stat(dbPath).then((info) => info.isDirectory(), isMissing);
     const space = exists ? await store.embeddingSpace(upgrade) : undefined;
     if (!space) return undefined;
@@ -259,15 +260,22 @@ export default function smartMemory(pi: ExtensionAPI): void {
   // Runs in the background so an unreachable server never delays a prompt. While the
   // connection backs off this fails fast; afterwards it reconnects.
   function retryShared(ctx: ExtensionContext) {
+    const current = remote;
+    // A new session replaces the connection; a result from the old one no longer applies.
+    const stale = () => remote !== current;
     retrying ??= (async () => {
       try {
         if (remoteFailure) {
-          activePreset = await openActivePreset(ctx);
+          const next = await openActivePreset(ctx);
+          if (stale()) return;
+          if (next) await bindProject(ctx);
+          if (stale()) return;
+          activePreset = next;
           remoteFailure = undefined;
-          panel.setActive(!!activePreset);
-          if (activePreset) await bindProject(ctx);
+          panel.setActive(!!next);
         } else await store.embeddingSpace();
       } catch { return; }
+      if (stale()) return;
       offlineWarned = false;
       await refreshCounts(ctx);
       notify(ctx, "Smart Mem shared database connected");
@@ -530,7 +538,8 @@ export default function smartMemory(pi: ExtensionAPI): void {
     if (!activePreset) return;
     let pins: string[] = [];
     if (!memoryPaused(ctx)) {
-      try { pins = await archive.pins(); }
+      // A silent connection, say after sleep, must not hold up the prompt for the full query deadline.
+      try { pins = await (remote ? abortable(archive.pins(), AbortSignal.timeout(3_000)) : archive.pins()); }
       catch (error) {
         if (!remote) throw error;
         warnOffline(ctx, error);
