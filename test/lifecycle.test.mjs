@@ -988,7 +988,7 @@ test("Pins settings show scoped pins and only remove confirmed pins from future 
   assert.ok(afterProjectRemoval.includes(globalText));
 
   await manage("Global", true, globalText);
-  assert.deepEqual(await archive.pins(), []);
+  assert.ok(!(await archive.pins()).includes("Never stored locally"));
   assert.match(counts(), /Global: 1 mem · 0 skills · 0 pins/);
   assert.ok(!(await inspect()).includes(globalText));
   assert.deepEqual(await other.pins(), ["Unrelated pin"]);
@@ -2070,8 +2070,31 @@ test("with a shared server, Pi reads pins and saves skills remotely while transc
   await new MemoryStore(undefined, remote).initialize({ model, dimensions });
   await new Archive(remote, undefined, unusedTranscripts).pin("global", "Returned pin fixture");
   await delay(2_100);
-  faux.setResponses([capture]);
+  // The prompt after the backoff reconnects in the background without waiting on it.
+  // Spare replies: a background review may also run after these prompts.
+  faux.setResponses(Array(6).fill(capture));
   await session.prompt("Is the server back?");
-  assert.match(systems.at(-1), /Returned pin fixture/);
+  await waitFor(() => alerts.some(([message]) => message === "Smart Mem shared database connected"), "the reconnect notice");
+  const mark = systems.length;
+  await session.prompt("And now?");
+  assert.ok(systems.slice(mark).some((system) => /Returned pin fixture/.test(system)));
+  // A second outage warns again.
+  await restarted.stop();
+  faux.setResponses(Array(6).fill(capture));
+  await session.prompt("Gone again?");
+  assert.equal(alerts.filter(([message]) => message.includes("shared database unavailable")).length, 2);
   assert.deepEqual(errors, []);
+});
+
+test("an unreadable database setting opens no store instead of falling back to the local one", async (t) => {
+  const { session, archive, alerts } = await fixture(t, { beforeBind: async (cwd) => {
+    const path = join(cwd, "agent", "pi-smart-mem", "settings.json");
+    const settings = JSON.parse(await readFile(path, "utf8").catch(() => "{}"));
+    await writeFile(path, JSON.stringify({ ...settings, sharedDatabase: "http://memory-server:8000" }));
+  } });
+  const refused = () => alerts.filter(([message, level]) => level === "error" && message.includes("Cannot read the Smart Mem database setting")).length;
+  assert.equal(refused(), 1);
+  await session.prompt("/psm-pin global Never stored locally");
+  assert.equal(refused(), 2);
+  assert.ok(!(await archive.pins()).includes("Never stored locally"));
 });

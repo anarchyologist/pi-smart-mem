@@ -76,6 +76,8 @@ export default function smartMemory(pi: ExtensionAPI): void {
   let target: DatabaseTarget = dbPath;
   let transcriptsReady = false;
   let remoteFailure: string | undefined;
+  let targetProblem: string | undefined;
+  let retrying: Promise<void> | undefined;
   let offlineWarned = false;
   let store = new MemoryStore(project, target);
   let archive = new Archive(target, project, dbPath);
@@ -164,6 +166,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
 
   function getStore() {
     if (activePreset) return store;
+    if (targetProblem) throw new Error(targetProblem);
     if (remoteFailure) throw new Error(`Smart Mem shared database is unavailable: ${remoteFailure}. It reconnects on a later prompt.`);
     throw new Error(lockProblem ?? `Smart Mem is not set up. Run /${commands.setup} in a main session`);
   }
@@ -253,18 +256,22 @@ export default function smartMemory(pi: ExtensionAPI): void {
     archive = new Archive(target, project, dbPath);
   }
 
-  async function reconnectShared(ctx: ExtensionContext) {
-    try { activePreset = await openActivePreset(ctx); }
-    catch (error) {
-      remoteFailure = error instanceof Error ? error.message : String(error);
-      return;
-    }
-    remoteFailure = undefined;
-    panel.setActive(!!activePreset);
-    if (!activePreset) return;
-    await bindProject(ctx);
-    await refreshCounts(ctx);
-    notify(ctx, "Smart Mem shared database connected");
+  // Runs in the background so an unreachable server never delays a prompt. While the
+  // connection backs off this fails fast; afterwards it reconnects.
+  function retryShared(ctx: ExtensionContext) {
+    retrying ??= (async () => {
+      try {
+        if (remoteFailure) {
+          activePreset = await openActivePreset(ctx);
+          remoteFailure = undefined;
+          panel.setActive(!!activePreset);
+          if (activePreset) await bindProject(ctx);
+        } else await store.embeddingSpace();
+      } catch { return; }
+      offlineWarned = false;
+      await refreshCounts(ctx);
+      notify(ctx, "Smart Mem shared database connected");
+    })().finally(() => { retrying = undefined; });
   }
 
   async function prepareSetup(ctx: ExtensionContext, current: ModelPreset | undefined, signal: AbortSignal) {
@@ -479,14 +486,22 @@ export default function smartMemory(pi: ExtensionAPI): void {
       if (main && ctx.hasUI) present(ctx, lockProblem, "warning");
       return;
     }
-    try {
-      await remote?.close();
-      await openTarget();
-      if (remote) {
+    targetProblem = undefined;
+    await remote?.close();
+    remote = undefined;
+    // Without a known target, open no store: falling back to the local one would split memories.
+    try { await openTarget(); }
+    catch (error) {
+      targetProblem = `Cannot read the Smart Mem database setting: ${error instanceof Error ? error.message : String(error)}`;
+      reportError(ctx, targetProblem);
+      return;
+    }
+    if (remote) {
+      try {
         await initializeTranscripts(dbPath);
         transcriptsReady = true;
-      }
-    } catch (error) { reportError(ctx, error); }
+      } catch (error) { reportError(ctx, error); }
+    }
     try { activePreset = await openActivePreset(ctx); }
     catch (error) {
       if (!remote) { reportError(ctx, error); return; }
@@ -511,11 +526,10 @@ export default function smartMemory(pi: ExtensionAPI): void {
     }
     const settings = await file.read();
     debugDatabaseQueries = settings.debugLogging;
-    if (remoteFailure) await reconnectShared(ctx);
+    if (remote && (remoteFailure || remote.problem)) retryShared(ctx);
     if (!activePreset) return;
     let pins: string[] = [];
-    // Reading pins is also the retry: during backoff it fails fast, afterwards it reconnects.
-    if (!remoteFailure) {
+    if (!memoryPaused(ctx)) {
       try { pins = await archive.pins(); }
       catch (error) {
         if (!remote) throw error;
