@@ -28,6 +28,24 @@ export function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise
   });
 }
 
+/**
+ * Like AbortSignal.timeout, but the timer keeps the process alive until it fires or
+ * is cleared: a pending connection whose only timer is unreferenced can otherwise
+ * leave a short-lived process with nothing to wake it.
+ */
+export function deadline(ms: number): { signal: AbortSignal; clear: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new DOMException("The operation timed out.", "TimeoutError")), ms);
+  return { signal: controller.signal, clear: () => clearTimeout(timer) };
+}
+
+/** Settles with the promise, or rejects with a TimeoutError after ms. */
+export async function withDeadline<T>(promise: Promise<T>, ms: number): Promise<T> {
+  const limit = deadline(ms);
+  try { return await abortable(promise, limit.signal); }
+  finally { limit.clear(); }
+}
+
 export async function connectSurreal({ url, credentials, signal, queryTimeoutMs }: RemoteConnection): Promise<Surreal> {
   const db = new Surreal();
   const close = () => void db.close().catch(() => {});
@@ -127,7 +145,12 @@ export class RemoteDatabase {
   }
 
   async #connectOnce(): Promise<Surreal> {
-    const deadline = AbortSignal.timeout(this.#connectTimeoutMs);
+    const limit = deadline(this.#connectTimeoutMs);
+    try { return await this.#connectWithin(limit.signal); }
+    finally { limit.clear(); }
+  }
+
+  async #connectWithin(deadline: AbortSignal): Promise<Surreal> {
     let credentials: RemoteCredentials;
     try { credentials = await this.#credentials(); }
     catch (error) {

@@ -21,7 +21,7 @@ import { MemoryPanel, memoryPanelShortcut, type Activity, type Level } from "./s
 import { MemoryStore, type Scope } from "./src/memory-store.ts";
 import { lookupNames, memoryTools, operation, registerTools, sessionSearchTool, toolNames } from "./src/memory-tools.ts";
 import { resolveProject } from "./src/project.ts";
-import { abortable, RemoteDatabase } from "./src/remote-database.ts";
+import { RemoteDatabase, withDeadline } from "./src/remote-database.ts";
 import { detectTrigger, injectionText, newReport, reviewTask, reviewTitle, runModel, type ModelContext, type RunReport, type Trigger, type UserTrigger } from "./src/review.ts";
 import { reviewEvidence } from "./src/review-evidence.ts";
 import { chooseEmbeddingModel, enableWindowsGpu, openSettings, prompt, SettingsFile, type Settings } from "./src/settings.ts";
@@ -539,7 +539,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     let pins: string[] = [];
     if (!memoryPaused(ctx)) {
       // A silent connection, say after sleep, must not hold up the prompt for the full query deadline.
-      try { pins = await (remote ? abortable(archive.pins(), AbortSignal.timeout(3_000)) : archive.pins()); }
+      try { pins = await (remote ? withDeadline(archive.pins(), 3_000) : archive.pins()); }
       catch (error) {
         if (!remote) throw error;
         warnOffline(ctx, error);
