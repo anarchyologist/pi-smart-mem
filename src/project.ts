@@ -4,8 +4,8 @@ import { link, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import { RecordId } from "surrealdb";
-import { withDatabase } from "./database.ts";
+import { AlreadyExistsError, RecordId, type Surreal } from "surrealdb";
+import { withDatabase, type DatabaseTarget } from "./database.ts";
 
 const exec = promisify(execFile);
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -78,34 +78,46 @@ async function createMarker(path: string, id: string): Promise<void> {
   } finally { await rm(temp, { force: true }); }
 }
 
-export async function resolveProject(cwd: string, dbPath: string): Promise<string> {
+export async function resolveProject(cwd: string, dbPath: DatabaseTarget): Promise<string> {
   const { root, origin } = await locate(cwd);
   const markerPath = join(root, ".pi", "smart-mem-id");
   const remote = origin ? new RecordId("smart_project_remote", originKey(origin, root)) : undefined;
   return withDatabase(dbPath, false, async (db) => {
     await db.query(`DEFINE TABLE IF NOT EXISTS smart_project SCHEMALESS;
       DEFINE TABLE IF NOT EXISTS smart_project_remote SCHEMALESS;`);
-    const [remoteProject] = remote
-      ? await db.query<[string | undefined]>("SELECT VALUE project FROM ONLY $remote", { remote })
-      : [undefined];
-    const marker = await readMarker(markerPath);
-    const [markerProject] = marker
-      ? await db.query<[string | undefined]>("SELECT VALUE project FROM ONLY $marker", { marker: new RecordId("smart_project", marker) })
-      : [undefined];
-    if (remoteProject && markerProject && remoteProject !== markerProject) {
-      throw new Error(`Project identity conflict in ${root}: Git origin and ${markerPath} identify different Smart Mem projects. Neither was changed.`);
+    for (let attempt = 1; ; attempt++) {
+      try { return await register(db, root, markerPath, remote); }
+      catch (error) {
+        // Another process or machine registered this project first. Reread its
+        // mappings; identities that still disagree fail in register.
+        const raced = error instanceof AlreadyExistsError || (error as NodeJS.ErrnoException).code === "EEXIST";
+        if (!raced || attempt >= 3) throw error;
+      }
     }
-    const project = remoteProject ?? markerProject ?? marker ?? randomUUID();
-    if (!marker) await createMarker(markerPath, project);
-    // An unregistered marker follows a matched origin without rewriting the file.
-    const registerMarker = marker ? !markerProject : !remoteProject;
-    const registerRemote = remote && !remoteProject;
-    if (registerMarker || registerRemote) {
-      await db.query(`BEGIN TRANSACTION;
-        ${registerMarker ? "CREATE $id SET project = $project;" : ""}
-        ${registerRemote ? "CREATE $remote SET project = $project;" : ""}
-        COMMIT TRANSACTION;`, { id: new RecordId("smart_project", marker ?? project), remote, project });
-    }
-    return project;
   });
+}
+
+async function register(db: Surreal, root: string, markerPath: string, remote?: RecordId): Promise<string> {
+  const [remoteProject] = remote
+    ? await db.query<[string | undefined]>("SELECT VALUE project FROM ONLY $remote", { remote })
+    : [undefined];
+  const marker = await readMarker(markerPath);
+  const [markerProject] = marker
+    ? await db.query<[string | undefined]>("SELECT VALUE project FROM ONLY $marker", { marker: new RecordId("smart_project", marker) })
+    : [undefined];
+  if (remoteProject && markerProject && remoteProject !== markerProject) {
+    throw new Error(`Project identity conflict in ${root}: Git origin and ${markerPath} identify different Smart Mem projects. Neither was changed.`);
+  }
+  const project = remoteProject ?? markerProject ?? marker ?? randomUUID();
+  if (!marker) await createMarker(markerPath, project);
+  // An unregistered marker follows a matched origin without rewriting the file.
+  const registerMarker = marker ? !markerProject : !remoteProject;
+  const registerRemote = remote && !remoteProject;
+  if (registerMarker || registerRemote) {
+    await db.query(`BEGIN TRANSACTION;
+      ${registerMarker ? "CREATE $id SET project = $project;" : ""}
+      ${registerRemote ? "CREATE $remote SET project = $project;" : ""}
+      COMMIT TRANSACTION;`, { id: new RecordId("smart_project", marker ?? project), remote, project });
+  }
+  return project;
 }

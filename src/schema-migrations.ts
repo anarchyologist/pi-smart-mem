@@ -1,4 +1,4 @@
-import { NotFoundError, type Surreal } from "surrealdb";
+import { isRetryableConflict, NotFoundError, type Surreal } from "surrealdb";
 import { databaseAccessSchema } from "./database-access.ts";
 
 // Version zero is the initialized schema before version tracking was added.
@@ -22,8 +22,19 @@ export const freshSchema = `${migrations.join("\n")}\n${setVersion(migrations.le
 
 export type SchemaMigrationObserver = (stage: "start" | "applied", from: number, to: number) => void;
 
-// The caller must hold the database lock across this read and all writes.
-export async function migrateSchema(db: Surreal, observe?: SchemaMigrationObserver, signal?: AbortSignal): Promise<void> {
+const concurrentChange = "Smart Mem schema changed during migration";
+
+// Each step applies only if the stored version is still the one it read, so a
+// client on a shared server never re-stamps a version another client advanced.
+const guardedStep = (from: number) => `BEGIN TRANSACTION;
+  DEFINE TABLE IF NOT EXISTS ${schemaTable} SCHEMAFULL;
+  DEFINE FIELD IF NOT EXISTS version ON ${schemaTable} TYPE int;
+  IF ((SELECT VALUE version FROM ONLY ${schemaRecord}) ?? 0) != ${from} { THROW "${concurrentChange}"; };
+  ${migrations[from]}
+  ${setVersion(from + 1)}
+  COMMIT TRANSACTION;`;
+
+async function storedVersion(db: Surreal): Promise<number> {
   let stored: { version: number } | undefined;
   try { [stored] = await db.query<[typeof stored]>(`SELECT version FROM ONLY ${schemaRecord}`); }
   catch (error) {
@@ -34,15 +45,26 @@ export async function migrateSchema(db: Surreal, observe?: SchemaMigrationObserv
   if (version > migrations.length) {
     throw new Error(`Smart Mem database schema ${version} is newer than supported schema ${migrations.length}. Update Smart Mem.`);
   }
-  for (let from = version; from < migrations.length; from++) {
+  return version;
+}
+
+// Locally the caller holds the database lock. On a shared server another client
+// can migrate at the same time; a step it already applied is reread, not repeated.
+export async function migrateSchema(db: Surreal, observe?: SchemaMigrationObserver, signal?: AbortSignal): Promise<void> {
+  for (let from = await storedVersion(db), rereads = 0; from < migrations.length;) {
     signal?.throwIfAborted();
     const to = from + 1;
     observe?.("start", from, to);
     try {
-      await db.query(`BEGIN TRANSACTION;\n${migrations[from]}\n${setVersion(to)}\nCOMMIT TRANSACTION;`);
+      await db.query(guardedStep(from));
     } catch (error) {
+      if ((String(error).includes(concurrentChange) || isRetryableConflict(error)) && rereads++ < migrations.length) {
+        from = await storedVersion(db);
+        continue;
+      }
       throw new Error(`Smart Mem database migration ${from} → ${to} failed: ${String(error)}`, { cause: error });
     }
     observe?.("applied", from, to);
+    from = to;
   }
 }

@@ -2,12 +2,13 @@ import { randomUUID } from "node:crypto";
 import { commands } from "./commands.ts";
 import type { Progress } from "./embeddings.ts";
 import type { HermesSource } from "./hermes-source.ts";
+import type { DatabaseTarget } from "./database.ts";
 import { MemoryStore, type Embedding, type ImportData } from "./memory-store.ts";
 import { resolveProject } from "./project.ts";
 
 export async function migrateHermes(options: {
   source: HermesSource;
-  dbPath: string;
+  dbPath: DatabaseTarget;
   force: boolean;
   embed: (text: string) => Promise<Embedding>;
   progress: Progress;
@@ -16,6 +17,7 @@ export async function migrateHermes(options: {
   const { source, dbPath, force, embed, progress, signal } = options;
   signal?.throwIfAborted();
   const store = new MemoryStore(undefined, dbPath);
+  if (force) store.exclusive("Forced Hermes import");
   if (!force && await store.hasStoredData(signal)) {
     throw new Error(`Smart Mem already contains data. Run /${commands.migrateHermes} force to replace it.`);
   }
