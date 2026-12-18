@@ -25,7 +25,7 @@ import { RemoteDatabase, SharedDatabaseError, withDeadline } from "./src/remote-
 import { detectTrigger, injectionText, newReport, reviewTask, reviewTitle, runModel, type ModelContext, type RunReport, type Trigger, type UserTrigger } from "./src/review.ts";
 import { reviewEvidence } from "./src/review-evidence.ts";
 import { chooseEmbeddingModel, enableWindowsGpu, openSettings, prompt, SettingsFile, type Settings } from "./src/settings.ts";
-import { checkSharedStore, configureSharedDatabase, readSharedCredentials } from "./src/shared-database.ts";
+import { checkSharedStore, configureSharedDatabase, sessionCredentials } from "./src/shared-database.ts";
 import { SharedEmbeddings } from "./src/shared-embeddings.ts";
 
 const injectedType = "smart-mem-injection";
@@ -267,11 +267,28 @@ export default function smartMemory(pi: ExtensionAPI): void {
 
   async function openTarget() {
     const url = (await file.read()).sharedDatabase;
-    remote = url ? new RemoteDatabase(url, () => readSharedCredentials(directory, url)) : undefined;
+    remote = url ? new RemoteDatabase(url, sessionCredentials(directory, url, file)) : undefined;
     target = remote ?? dbPath;
     project = undefined;
     store = new MemoryStore(project, target);
     archive = new Archive(target, project, dbPath);
+  }
+
+  // A slow but healthy read can restore memory during this very turn. Keep the
+  // same probe until the SDK returns or drops the socket, even across prompts.
+  function finishPinRead(ctx: ExtensionContext, current: RemoteDatabase, reading: Promise<string[]>) {
+    const probe = reading.then(() => {
+      if (remote !== current || current.problem) return;
+      remoteFailure = undefined;
+      offlineWarned = false;
+      notify(ctx, "Smart Mem shared database connected");
+    }, () => {
+      if (remote !== current) return;
+      retrying = undefined;
+      return connectShared(ctx, current);
+    });
+    retrying = probe;
+    void probe.catch(() => {}).finally(() => { if (retrying === probe) retrying = undefined; });
   }
 
   // Startup and recovery share one operation. Only startup waits for it, and
@@ -399,6 +416,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     if (trigger === "initial") initialPending = true;
     void jobs.enqueue({ title: injectionTitle, run: async (signal) => {
       try {
+        if (memoryPaused(ctx)) return;
         const addition = await progress(ctx, injectionTitle, () => selectInjection(ctx, settings, messages, { modelContext, signal }));
         signal.throwIfAborted();
         if (trigger === "initial") {
@@ -436,18 +454,22 @@ export default function smartMemory(pi: ExtensionAPI): void {
     return { customType: injectedType, content: `${prompt(settings, "injected")}\n\n${kept.join("\n\n")}`, display: false };
   }
 
-  function queueReview(ctx: ExtensionContext, settings: Settings, trigger: Trigger, messages: Message[], request?: string) {
+  function queueReview(ctx: ExtensionContext, settings: Settings, trigger: Trigger, messages: Message[], request?: UserTrigger & { timestamp: number }) {
     const title = `Memory review · ${trigger}`;
     const systemPrompt = ctx.getSystemPrompt();
     const modelContext: ModelContext = { model: ctx.model, modelRegistry: ctx.modelRegistry, thinkingLevel: pi.getThinkingLevel(), getSystemPrompt: () => systemPrompt };
     const evidence = settings.reviewTools.includes(toolNames.reinforceMemory) ? reviewEvidence(ctx.sessionManager.getBranch(), messages) : undefined;
     jobs.enqueue({ title, run: async (lifetime) => {
+      if (memoryPaused(ctx)) {
+        if (request) pending.push(request);
+        return;
+      }
       const activity = begin(ctx, title);
       const timeout = new AbortController();
       const timer = trigger === "flush" ? setTimeout(() => timeout.abort(new DOMException("Memory review timed out", "TimeoutError")), Math.min(settings.flushSeconds * 1000, 2_147_483_647)) : undefined;
       const signal = timer ? AbortSignal.any([lifetime, timeout.signal]) : lifetime;
       try {
-        const row = await review(modelContext, settings, trigger, messages, evidence, request, signal);
+        const row = await review(modelContext, settings, trigger, messages, evidence, request?.text, signal);
         if (lifetime.aborted) return;
         if (row.saved) await refreshCounts(ctx);
         if (lifetime.aborted) return;
@@ -576,11 +598,15 @@ export default function smartMemory(pi: ExtensionAPI): void {
     let pins: string[] = [];
     if (!memoryPaused(ctx)) {
       // A silent connection, say after sleep, must not hold up the prompt for the full query deadline.
-      try { pins = await (remote ? withDeadline(archive.pins(), 3_000) : archive.pins()); }
+      const current = remote;
+      const reading = archive.pins();
+      try { pins = await (current ? withDeadline(reading, 3_000) : reading); }
       catch (error) {
-        if (!remote) throw error;
+        if (!current) throw error;
+        if (remote !== current) return;
         remoteFailure = error instanceof Error ? error.message : String(error);
         warnOffline(ctx, remoteFailure);
+        if (error instanceof DOMException && error.name === "TimeoutError") finishPinRead(ctx, current, reading);
       }
     }
     const active = new Set(pi.getActiveTools());
@@ -684,7 +710,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
   pi.registerShortcut(memoryPanelShortcut, { description: "Toggle Memory panel details", handler: (ctx) => { if (hasPanel(ctx)) panel.toggle(); } });
 
   pi.on("message_end", async ({ message }, ctx) => {
-    if (!activePreset || message.role !== "user" || memoryPaused(ctx)) return;
+    if (!activePreset || message.role !== "user") return;
     const text = contentText(message.content);
     try {
       const kind = detectTrigger(text, await file.read());
@@ -750,7 +776,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
         const active = ctx.sessionManager.buildSessionProjection().messages;
         const messages = withActiveContext(convertToLlm(active));
         for (const request of pending.splice(0)) {
-          if (users.includes(request.timestamp)) queueReview(ctx, settings, request.kind, messages, request.text);
+          if (users.includes(request.timestamp)) queueReview(ctx, settings, request.kind, messages, request);
         }
         if (due && users.length >= 3 && active.filter((m) => "content" in m && (contentText(m.content).trim() || (Array.isArray(m.content) && m.content.some(({ type }) => type === "image" || type === "toolCall")))).length >= 4) {
           queueReview(ctx, settings, "periodic", messages);
@@ -770,6 +796,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     const title = "Automatic linking";
     const modelContext = maintenanceModelContext(ctx);
     jobs.enqueue({ title, run: async (signal) => {
+      if (memoryPaused(ctx)) return;
       let activity: Activity | undefined;
       try {
         const result = await runMaintenance({ kind: "link", scopes: project ? ["project", "global"] : ["global"], automatic: true, ctx: modelContext, store, settings,

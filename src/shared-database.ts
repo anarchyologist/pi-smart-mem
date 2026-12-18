@@ -23,7 +23,25 @@ export function parseSharedDatabaseUrl(value: string): string {
   return url.href;
 }
 
-export async function readSharedCredentials(directory: string, url: string): Promise<RemoteCredentials> {
+// Unbound credentials from older builds are safe to reuse only if they were
+// present at session start and have not changed. Never downgrade a bound file.
+export function sessionCredentials(directory: string, url: string, file: SettingsFile): () => Promise<RemoteCredentials> {
+  let first = true;
+  let original: RemoteCredentials | undefined;
+  return async () => {
+    const initial = first;
+    first = false;
+    const { legacy, credentials } = await readSharedCredentials(directory, url);
+    if (!legacy) original = undefined;
+    else if (initial && (await file.read()).sharedDatabase === url) original = credentials;
+    else if (original?.username !== credentials.username || original.password !== credentials.password) {
+      throw new SharedDatabaseError("Smart Mem shared database credentials changed. Check /psm-settings and run /reload.");
+    }
+    return credentials;
+  };
+}
+
+async function readSharedCredentials(directory: string, url: string) {
   let value: Partial<RemoteCredentials> & { url?: string; credentials?: RemoteCredentials };
   try { value = JSON.parse(await readFile(join(directory, credentialsFile), "utf8")); }
   catch (error) {
@@ -36,7 +54,7 @@ export async function readSharedCredentials(directory: string, url: string): Pro
   if (!legacy && value.url !== url) throw new SharedDatabaseError("Smart Mem credentials belong to a different server. Run /reload or check /psm-settings.");
   const { username, password } = (legacy ? value : value.credentials) ?? {};
   if (typeof username !== "string" || !username || typeof password !== "string" || !password) throw new SharedDatabaseError(missing);
-  return { username, password };
+  return { legacy, credentials: { username, password } };
 }
 
 async function writeSharedCredentials(directory: string, url: string, credentials: RemoteCredentials): Promise<void> {

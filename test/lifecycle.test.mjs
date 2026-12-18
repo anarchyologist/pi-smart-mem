@@ -2161,10 +2161,11 @@ test("shared startup hands slow project registration to the background", realSer
 test("a silent shared pin read pauses reviews and the next prompt does not wait for pins", realServer, async (t) => {
   const held = [];
   let silent = false;
-  const { session, faux, alerts, directory } = await proxyFixture(t, (chunk, client) => {
+  const { session, faux, alerts, directory, sessionManager } = await proxyFixture(t, (chunk, client) => {
     if (silent) held.push(() => client.write(chunk));
     else client.write(chunk);
   });
+  await new SettingsFile(directory).update({ initialMessages: 100, periodicTurns: 100 });
   silent = true;
   faux.setResponses(Array(5).fill(fauxAssistantMessage("ok")));
   await session.prompt("Remember this: use fixtures for regression checks.");
@@ -2176,6 +2177,29 @@ test("a silent shared pin read pauses reviews and the next prompt does not wait 
   silent = false;
   for (const send of held) send();
   await waitFor(() => alerts.some(([message]) => message === "Smart Mem shared database connected"), "recovery after a silent pin query");
+  await session.prompt("Can we continue?");
+  await waitForReviews(sessionManager, 1);
+  assert.equal(rows(sessionManager)[0].trigger, "explicit");
+});
+
+test("a queued review cannot start during a shared outage", realServer, async (t) => {
+  let silent = false;
+  const { session, faux, alerts, directory, sessionManager } = await proxyFixture(t, (chunk, client) => {
+    if (!silent) client.write(chunk);
+  });
+  await new SettingsFile(directory).update({ initialMessages: 100, periodicTurns: 100, reviewTools: [] });
+  const held = Promise.withResolvers();
+  t.after(() => held.resolve(fauxAssistantMessage("Finished")));
+  faux.setResponses([fauxAssistantMessage("Ok"), () => held.promise, ...Array(4).fill(fauxAssistantMessage("Ok"))]);
+  await session.prompt("Remember this: use fixtures for regression checks.");
+  await waitFor(() => faux.state.callCount === 2, "first review");
+  await session.prompt("Remember this: keep fixtures isolated.");
+  silent = true;
+  await session.prompt("Are you there?");
+  assert.ok(alerts.some(([message]) => message.includes("shared database unavailable")));
+  held.resolve(fauxAssistantMessage("Finished"));
+  await waitForReviews(sessionManager, 1);
+  assert.equal(faux.state.callCount, 4);
 });
 
 for (const change of ["schema", "model"]) test(`a shared reconnect rejects a changed ${change} before reading pins`, realServer, async (t) => {

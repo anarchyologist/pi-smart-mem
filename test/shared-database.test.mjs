@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SharedDatabaseError } from "../src/remote-database.ts";
-import { configureSharedDatabase, parseSharedDatabaseUrl, readSharedCredentials } from "../src/shared-database.ts";
+import { configureSharedDatabase, parseSharedDatabaseUrl, sessionCredentials } from "../src/shared-database.ts";
 import { SettingsFile } from "../src/settings.ts";
 
 const password = "correct-horse-battery";
@@ -39,7 +39,7 @@ test("saving a shared database tests the connection, stores credentials privatel
   await run();
   assert.deepEqual(tested, [["ws://memory-server:8000/", { username: "psm", password }]]);
   assert.equal((await file.read()).sharedDatabase, "ws://memory-server:8000/");
-  assert.deepEqual(await readSharedCredentials(directory, "ws://memory-server:8000/"), { username: "psm", password });
+  assert.deepEqual(await sessionCredentials(directory, "ws://memory-server:8000/", file)(), { username: "psm", password });
   if (process.platform !== "win32") assert.equal((await stat(join(directory, "shared-database-credentials.json"))).mode & 0o777, 0o600);
   assert.doesNotMatch(await readFile(join(directory, "settings.json"), "utf8"), new RegExp(password));
   assert.deepEqual(notices, [["Test connection: Connected. The shared database uses fixture (3d). Run /reload to switch this session to the shared database.", "info"]]);
@@ -48,16 +48,33 @@ test("saving a shared database tests the connection, stores credentials privatel
 test("an old session cannot reconnect to its server with another server's saved password", async (t) => {
   const old = "wss://old.example.test/";
   const next = "wss://new.example.test/";
-  const { directory, run } = await fixture(t, ["Use a shared server", old, "psm", "old-password",
+  const { directory, file, run } = await fixture(t, ["Use a shared server", old, "psm", "old-password",
     "Change server or credentials", next, "psm", password]);
   await run();
-  const reconnect = () => readSharedCredentials(directory, old);
+  const reconnect = sessionCredentials(directory, old, file);
   assert.equal((await reconnect()).password, "old-password");
   await run();
   await assert.rejects(reconnect(), /different server/);
-  assert.equal((await readSharedCredentials(directory, next)).password, password);
+  assert.equal((await sessionCredentials(directory, next, file)()).password, password);
   // Older builds only read top-level credentials. They must fail closed too.
   assert.equal(JSON.parse(await readFile(join(directory, "shared-database-credentials.json"), "utf8")).password, undefined);
+});
+
+test("a reconnect refuses credentials rewritten by a legacy build", async (t) => {
+  const url = "wss://old.example.test/";
+  const { directory, file, run } = await fixture(t, ["Change server or credentials", url, "psm", password]);
+  const legacy = (password) => writeFile(join(directory, "shared-database-credentials.json"), JSON.stringify({ username: "psm", password }));
+  await file.update({ sharedDatabase: url });
+  await legacy("original");
+  const reconnect = sessionCredentials(directory, url, file);
+  assert.equal((await reconnect()).password, "original");
+  assert.equal((await reconnect()).password, "original");
+  await legacy("another-server");
+  await assert.rejects(reconnect(), /credentials changed/);
+  await run();
+  assert.equal((await reconnect()).password, password);
+  await legacy("original");
+  await assert.rejects(reconnect(), /credentials changed/);
 });
 
 test("a failed connection test saves nothing unless confirmed; clearing removes the credentials", async (t) => {
@@ -65,7 +82,7 @@ test("a failed connection test saves nothing unless confirmed; clearing removes 
   const declined = await fixture(t, ["Use a shared server", "ws://memory-server:8000", "psm", password, false], failing);
   await declined.run();
   assert.equal((await declined.file.read()).sharedDatabase, undefined);
-  await assert.rejects(readSharedCredentials(declined.directory, "ws://memory-server:8000/"), /credentials are missing/);
+  await assert.rejects(sessionCredentials(declined.directory, "ws://memory-server:8000/", declined.file)(), /credentials are missing/);
 
   const { file, notices, run } = await fixture(t, ["Use a shared server", "ws://psm@memory-server:8000"]);
   await run();
@@ -78,7 +95,7 @@ test("a failed connection test saves nothing unless confirmed; clearing removes 
   assert.match(saved.notices[0][0], /rejected the username or password/);
   await saved.run();
   assert.equal((await saved.file.read()).sharedDatabase, undefined);
-  await assert.rejects(readSharedCredentials(saved.directory, "ws://memory-server:8000/"), /credentials are missing/);
+  await assert.rejects(sessionCredentials(saved.directory, "ws://memory-server:8000/", saved.file)(), /credentials are missing/);
 });
 
 test("settings reject a hand-edited shared database URL with credentials", async (t) => {
@@ -86,5 +103,5 @@ test("settings reject a hand-edited shared database URL with credentials", async
   await writeFile(join(directory, "settings.json"), JSON.stringify({ sharedDatabase: `ws://psm:${password}@db:8000` }));
   await assert.rejects(file.read(), (error) => error.message === "Invalid Smart Mem setting: sharedDatabase");
   await writeFile(join(directory, "shared-database-credentials.json"), `{"username": "psm", "password": "${password}"`);
-  await assert.rejects(readSharedCredentials(directory, "ws://db:8000/"), (error) => !error.message.includes(password));
+  await assert.rejects(sessionCredentials(directory, "ws://db:8000/", file)(), (error) => !error.message.includes(password));
 });
