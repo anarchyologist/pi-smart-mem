@@ -1973,10 +1973,11 @@ test("subagent uses exposed memory tool without automatic review or injection", 
 });
 
 test("an unreachable shared database keeps Pi and transcript search working without writing memories locally", async (t) => {
-  const closed = createServer();
+  // Drops every connection. Keeping the port bound stops a parallel test from taking it.
+  const closed = createServer((socket) => socket.destroy());
   await once(closed.listen(0, "127.0.0.1"), "listening");
+  t.after(() => closed.close());
   const { port } = closed.address();
-  await new Promise((resolve) => closed.close(resolve));
   const password = "lifecycle-secret-password";
   let pick;
   const menus = [];
@@ -1996,7 +1997,9 @@ test("an unreachable shared database keeps Pi and transcript search working with
   const dbPath = join(directory, "db");
   const warnings = () => alerts.filter(([message, level]) => level === "warning" && message.includes("shared database unavailable"));
   // A loaded machine can report the refusal after the startup wait; it then arrives in the background.
-  await waitFor(() => warnings().length > 0, "the unavailable warning");
+  await waitFor(() => warnings().length > 0, "the unavailable warning").catch((error) => {
+    throw new Error(`${error.message}; alerts: ${JSON.stringify(alerts)}`);
+  });
   assert.equal(warnings().length, 1);
   assert.match(warnings()[0][0], /unreachable\. Memory features pause until it reconnects; transcript search still works/);
   assert.ok(!alerts.some(([message]) => message.includes("/psm-setup")));
