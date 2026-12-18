@@ -2052,7 +2052,12 @@ test("a shared database that does not answer at startup keeps connecting in the 
   await session.prompt("Remember the fixture");
   assert.equal(results[0].isError, true);
   assert.match(contentText(results[0].content), /still connecting/);
-  // The connection deadline is 10 seconds from startup.
+  // Reloading cancels the pending connection instead of waiting out its deadline.
+  const reloading = Date.now();
+  await session.reload();
+  assert.ok(Date.now() - reloading < 6_000, `reload took ${Date.now() - reloading}ms`);
+  assert.deepEqual(warnings(), []);
+  // The new session's connection deadline is 10 seconds from its start.
   const deadline = Date.now() + 12_000;
   while (!warnings().length && Date.now() < deadline) await delay(50);
   assert.equal(warnings().length, 1);
@@ -2060,14 +2065,16 @@ test("a shared database that does not answer at startup keeps connecting in the 
   assert.deepEqual(errors, []);
 });
 
-test("a shared database slower than the startup wait enables memory without a warning", { skip: surrealBin ? false : "needs PSM_TEST_SURREAL_BIN", timeout: 30_000 }, async (t) => {
+for (const initialized of [true, false]) test(`a shared database slower than the startup wait ${initialized ? "enables memory without a warning" : "still reports that setup is needed"}`, { skip: surrealBin ? false : "needs PSM_TEST_SURREAL_BIN", timeout: 30_000 }, async (t) => {
   const server = await startServer(await freePort());
   t.after(() => server.stop());
   const remote = new RemoteDatabase(server.url, async () => server.credentials);
   t.after(() => remote.close());
   const { model, dimensions } = models[0];
-  await new MemoryStore(undefined, remote).initialize({ model, dimensions });
-  await new Archive(remote, undefined, join(tmpdir(), "smart-mem-unused-transcripts")).pin("global", "Slow pin fixture");
+  if (initialized) {
+    await new MemoryStore(undefined, remote).initialize({ model, dimensions });
+    await new Archive(remote, undefined, join(tmpdir(), "smart-mem-unused-transcripts")).pin("global", "Slow pin fixture");
+  }
   // Holds each connection for 4 seconds, past the 3-second startup wait, then relays it.
   const upstream = new URL(server.url);
   const sockets = new Set();
@@ -2089,6 +2096,11 @@ test("a shared database slower than the startup wait enables memory without a wa
     beforeBind: useSharedDatabase(`ws://127.0.0.1:${proxy.address().port}`, server.credentials) });
   assert.deepEqual(alerts.filter(([, level]) => level !== "info"), []);
   await waitFor(async () => (await readFile(join(directory, "smart-mem.log"), "utf8").catch(() => "")).includes("shared.connected"), "the background connection");
+  if (!initialized) {
+    await waitFor(() => alerts.some(([message, level]) => level === "warning" && message.includes("/psm-setup")), "the setup notice");
+    assert.deepEqual(errors, []);
+    return;
+  }
   const systems = [];
   faux.setResponses(Array(4).fill(({ messages }) => { systems.push(getCurrentSystemPrompt(messages)); return fauxAssistantMessage("ok"); }));
   await session.prompt("Is memory on?");

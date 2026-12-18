@@ -183,6 +183,9 @@ export default function smartMemory(pi: ExtensionAPI): void {
     const reason = problem instanceof Error ? problem.message : String(problem);
     notify(ctx, `Smart Mem shared database unavailable: ${reason}. Memory features pause until it reconnects; transcript search still works.`, "warning");
   }
+  function warnNotSetUp(ctx: ExtensionContext) {
+    if (main && ctx.hasUI) notify(ctx, `Smart Mem is not set up. Run /${commands.setup} to set it up.`, "warning");
+  }
   // Pins, injection, reviews and linking skip quietly while the shared server is unavailable.
   function memoryPaused(ctx: ExtensionContext) {
     if (connecting) return true;
@@ -244,12 +247,13 @@ export default function smartMemory(pi: ExtensionAPI): void {
   const reviewTools = tools.filter(({ name }) => name !== toolNames.skillSave && name !== toolNames.skillRemove);
   registerTools(pi, main ? tools : reviewTools);
 
-  async function bindProject(ctx: ExtensionContext) {
-    try { project = await resolveProject(ctx.cwd, target); }
-    catch (error) {
-      project = undefined;
-      reportError(ctx, error);
-    }
+  // `stale` is true once a newer session owns the state; its result is then dropped.
+  async function bindProject(ctx: ExtensionContext, stale = () => false) {
+    let resolved: string | undefined;
+    try { resolved = await resolveProject(ctx.cwd, target); }
+    catch (error) { if (!stale()) reportError(ctx, error); }
+    if (stale()) return;
+    project = resolved;
     store = new MemoryStore(project, target);
     archive = new Archive(target, project, dbPath);
   }
@@ -276,12 +280,13 @@ export default function smartMemory(pi: ExtensionAPI): void {
         if (pending || remoteFailure) {
           const next = await (pending ?? openActivePreset(ctx));
           if (stale()) return;
-          if (next) await bindProject(ctx);
+          if (next) await bindProject(ctx, stale);
           if (stale()) return;
           activePreset = next;
           remoteFailure = undefined;
           connecting = false;
           panel.setActive(!!next);
+          if (pending && !next) warnNotSetUp(ctx);
         } else await store.embeddingSpace();
       } catch (error) {
         if (pending && !stale()) {
@@ -504,6 +509,11 @@ export default function smartMemory(pi: ExtensionAPI): void {
 
   pi.on("session_start", async (_event, ctx) => {
     activeContext = ctx;
+    // Drop the previous connection first, so its background work sees itself as stale.
+    const previous = remote;
+    remote = undefined;
+    retrying = undefined;
+    await previous?.close();
     activePreset = undefined;
     lockProblem = undefined;
     remoteFailure = undefined;
@@ -518,9 +528,6 @@ export default function smartMemory(pi: ExtensionAPI): void {
       return;
     }
     targetProblem = undefined;
-    const previous = remote;
-    remote = undefined;
-    await previous?.close();
     // Without a known target, open no store: falling back to the local one would split memories.
     try { await openTarget(); }
     catch (error) {
@@ -553,7 +560,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     }
     void log.write("session.start", { mode: ctx.mode, configured: !!activePreset, model: activePreset?.model, project, shared: !!remote });
     initial = ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === initialType);
-    if (!activePreset && !remoteFailure && !connecting && main && ctx.hasUI) notify(ctx, `Smart Mem is not set up. Run /${commands.setup} to set it up.`, "warning");
+    if (!activePreset && !remoteFailure && !connecting) warnNotSetUp(ctx);
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
@@ -602,14 +609,15 @@ export default function smartMemory(pi: ExtensionAPI): void {
     jobs.stop();
     panel.dispose();
     toolActivity.clear();
+    // Clearing it first makes background work from this session stale.
+    const closing = remote;
+    remote = undefined;
+    retrying = undefined;
     try {
       if (main && (activePreset || transcriptsReady) && event.reason !== "reload") await indexCurrent(ctx);
     } catch (error) { reportError(ctx, error); }
     finally {
       embeddings.close();
-      // Clearing it first makes a background connection from this session stale.
-      const closing = remote;
-      remote = undefined;
       await closing?.close();
       if (!lockProblem) await log.write("session.shutdown", { reason: event.reason });
     }

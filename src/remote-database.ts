@@ -87,6 +87,7 @@ export class RemoteDatabase {
   #retryAt = 0;
   #problem?: SharedDatabaseError;
   #closed = false;
+  readonly #closing = new AbortController();
 
   constructor(url: string, credentials: () => Promise<RemoteCredentials>, { connect = connectSurreal, connectTimeoutMs = 10_000, queryTimeoutMs = 30_000 }: Options = {}) {
     this.#url = url;
@@ -114,6 +115,8 @@ export class RemoteDatabase {
 
   async close(): Promise<void> {
     this.#closed = true;
+    // Cancels a connection attempt still in flight instead of waiting out its deadline.
+    this.#closing.abort();
     const client = this.#client;
     this.#client = undefined;
     await client?.then((db) => db.close(), () => {});
@@ -146,7 +149,7 @@ export class RemoteDatabase {
 
   async #connectOnce(): Promise<Surreal> {
     const limit = deadline(this.#connectTimeoutMs);
-    try { return await this.#connectWithin(limit.signal); }
+    try { return await this.#connectWithin(AbortSignal.any([limit.signal, this.#closing.signal])); }
     finally { limit.clear(); }
   }
 
@@ -180,6 +183,7 @@ export class RemoteDatabase {
 
   #connectionError(error: unknown, deadline: AbortSignal): SharedDatabaseError {
     if (error instanceof SharedDatabaseError) return error;
+    if (this.#closed) return new SharedDatabaseError("Smart Mem shared database connection is closed");
     if (deadline.aborted) return new SharedDatabaseError(`Smart Mem shared database did not respond within ${this.#connectTimeoutMs / 1000}s`);
     if (error instanceof NotAllowedError) return new SharedDatabaseError("Smart Mem shared database rejected the username or password");
     return new SharedDatabaseError("Smart Mem shared database is unreachable");

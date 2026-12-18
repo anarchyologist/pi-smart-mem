@@ -66,6 +66,18 @@ test("remote connect has a deadline and later calls back off instead of retrying
   assert.equal(calls.length, 1);
 });
 
+test("closing cancels a connection attempt that is still in flight", { timeout: 5_000 }, async () => {
+  let signal;
+  const { remote } = harness((connection) => { signal = connection.signal; return new Promise(() => {}); }, { connectTimeoutMs: 60_000 });
+  const pending = remote.run(async () => 1);
+  await delay(10);
+  const started = Date.now();
+  await remote.close();
+  assert.ok(Date.now() - started < 1_000);
+  assert.ok(signal.aborted);
+  await assert.rejects(pending, (error) => assertSafe(error, /connection is closed/));
+});
+
 test("remote failures are sanitized: credentials, unreachable servers, versions and query errors", async (t) => {
   await t.test("rejected credentials", async () => {
     const { remote } = harness(async () => { throw new NotAllowedError({ kind: "NotAllowed", message: `bad ${credentials.password} for ${url}` }); });
