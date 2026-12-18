@@ -1995,6 +1995,8 @@ test("an unreachable shared database keeps Pi and transcript search working with
   });
   const dbPath = join(directory, "db");
   const warnings = () => alerts.filter(([message, level]) => level === "warning" && message.includes("shared database unavailable"));
+  // A loaded machine can report the refusal after the startup wait; it then arrives in the background.
+  await waitFor(() => warnings().length > 0, "the unavailable warning");
   assert.equal(warnings().length, 1);
   assert.match(warnings()[0][0], /unreachable\. Memory features pause until it reconnects; transcript search still works/);
   assert.ok(!alerts.some(([message]) => message.includes("/psm-setup")));
