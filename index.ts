@@ -260,7 +260,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
 
   async function openTarget() {
     const url = (await file.read()).sharedDatabase;
-    remote = url ? new RemoteDatabase(url, () => readSharedCredentials(directory)) : undefined;
+    remote = url ? new RemoteDatabase(url, () => readSharedCredentials(directory, url)) : undefined;
     target = remote ?? dbPath;
     project = undefined;
     store = new MemoryStore(project, target);

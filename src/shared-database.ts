@@ -21,22 +21,27 @@ export function parseSharedDatabaseUrl(value: string): string {
   return url.href;
 }
 
-export async function readSharedCredentials(directory: string): Promise<RemoteCredentials> {
-  let value: Partial<RemoteCredentials>;
+export async function readSharedCredentials(directory: string, url: string): Promise<RemoteCredentials> {
+  let value: Partial<RemoteCredentials> & { url?: string; credentials?: RemoteCredentials };
   try { value = JSON.parse(await readFile(join(directory, credentialsFile), "utf8")); }
   catch (error) {
     throw new SharedDatabaseError((error as NodeJS.ErrnoException).code === "ENOENT" ? missing : "Cannot read Smart Mem shared database credentials");
   }
-  const { username, password } = value ?? {};
+  // Pre-release files stored the credentials directly. New saves nest them so even
+  // an older session still running cannot send a new password to its old server.
+  if (!value || typeof value !== "object") throw new SharedDatabaseError(missing);
+  const legacy = !("url" in value) && !("credentials" in value);
+  if (!legacy && value.url !== url) throw new SharedDatabaseError("Smart Mem credentials belong to a different server. Run /reload or check /psm-settings.");
+  const { username, password } = (legacy ? value : value.credentials) ?? {};
   if (typeof username !== "string" || !username || typeof password !== "string" || !password) throw new SharedDatabaseError(missing);
   return { username, password };
 }
 
-export async function writeSharedCredentials(directory: string, credentials: RemoteCredentials): Promise<void> {
+async function writeSharedCredentials(directory: string, url: string, credentials: RemoteCredentials): Promise<void> {
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const temp = join(directory, `.${credentialsFile}-${randomUUID()}.tmp`);
   try {
-    await writeFile(temp, JSON.stringify(credentials) + "\n", { mode: 0o600, flag: "wx" });
+    await writeFile(temp, JSON.stringify({ url, credentials }) + "\n", { mode: 0o600, flag: "wx" });
     await rename(temp, join(directory, credentialsFile));
   } finally { await rm(temp, { force: true }); }
 }
@@ -85,7 +90,7 @@ export async function configureSharedDatabase(ctx: ExtensionContext, file: Setti
     result = errorText(error);
   }
   if (!connected && !await ctx.ui.confirm("Test connection failed", `${result}\n\nSave these settings anyway?`)) return;
-  await writeSharedCredentials(directory, { username, password });
+  await writeSharedCredentials(directory, url, { username, password });
   await file.update({ sharedDatabase: url });
   ctx.ui.notify(`Test connection: ${result} Run /reload to switch this session to the shared database.`, connected ? "info" : "warning");
 }
