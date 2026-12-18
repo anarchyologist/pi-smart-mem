@@ -88,7 +88,7 @@ export class RemoteDatabase {
   #problem?: SharedDatabaseError;
   #closed = false;
 
-  constructor(url: string, credentials: () => Promise<RemoteCredentials>, { connect = connectSurreal, connectTimeoutMs = 3_000, queryTimeoutMs = 30_000 }: Options = {}) {
+  constructor(url: string, credentials: () => Promise<RemoteCredentials>, { connect = connectSurreal, connectTimeoutMs = 10_000, queryTimeoutMs = 30_000 }: Options = {}) {
     this.#url = url;
     this.#credentials = credentials;
     this.#connect = connect;

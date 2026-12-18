@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { createServer } from "node:net";
+import { connect, createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -2023,6 +2023,77 @@ test("an unreachable shared database keeps Pi and transcript search working with
   assert.ok(alerts.some(([message]) => message.startsWith("Database access is unavailable with a shared database")));
   const log = await readFile(join(directory, "smart-mem.log"), "utf8");
   assert.doesNotMatch(log, new RegExp(`${password}|ws://`));
+  assert.deepEqual(errors, []);
+});
+
+const useSharedDatabase = (url, credentials) => async (root) => {
+  const smartMem = join(root, "agent", "pi-smart-mem");
+  await new SettingsFile(smartMem).update({ sharedDatabase: url });
+  await writeFile(join(smartMem, "shared-database-credentials.json"), JSON.stringify(credentials), { mode: 0o600 });
+};
+
+test("a shared database that does not answer at startup keeps connecting in the background, then warns once", { timeout: 30_000 }, async (t) => {
+  // Accepts connections and never answers, like a relayed link at its worst.
+  const sockets = new Set();
+  const silent = createServer((socket) => { sockets.add(socket); socket.on("error", () => {}); });
+  await once(silent.listen(0, "127.0.0.1"), "listening");
+  t.after(() => { for (const socket of sockets) socket.destroy(); silent.close(); });
+  const { session, faux, alerts, errors } = await fixture(t, { setup: true,
+    beforeBind: useSharedDatabase(`ws://127.0.0.1:${silent.address().port}`, { username: "psm", password: "fixture-password" }) });
+  const warnings = () => alerts.filter(([message, level]) => level === "warning" && message.includes("shared database unavailable"));
+  assert.deepEqual(warnings(), []);
+  assert.ok(!alerts.some(([message]) => message.includes("/psm-setup")));
+
+  const results = [];
+  faux.setResponses([
+    () => fauxAssistantMessage(fauxToolCall("psm_memory_add", { scope: "global", kind: "note", text: "Remember the fixture" })),
+    ({ messages }) => { results.push(messages.findLast(({ role }) => role === "toolResult")); return fauxAssistantMessage("Done"); },
+  ]);
+  await session.prompt("Remember the fixture");
+  assert.equal(results[0].isError, true);
+  assert.match(contentText(results[0].content), /still connecting/);
+  // The connection deadline is 10 seconds from startup.
+  const deadline = Date.now() + 12_000;
+  while (!warnings().length && Date.now() < deadline) await delay(50);
+  assert.equal(warnings().length, 1);
+  assert.match(warnings()[0][0], /did not respond within 10s/);
+  assert.deepEqual(errors, []);
+});
+
+test("a shared database slower than the startup wait enables memory without a warning", { skip: surrealBin ? false : "needs PSM_TEST_SURREAL_BIN", timeout: 30_000 }, async (t) => {
+  const server = await startServer(await freePort());
+  t.after(() => server.stop());
+  const remote = new RemoteDatabase(server.url, async () => server.credentials);
+  t.after(() => remote.close());
+  const { model, dimensions } = models[0];
+  await new MemoryStore(undefined, remote).initialize({ model, dimensions });
+  await new Archive(remote, undefined, join(tmpdir(), "smart-mem-unused-transcripts")).pin("global", "Slow pin fixture");
+  // Holds each connection for 4 seconds, past the 3-second startup wait, then relays it.
+  const upstream = new URL(server.url);
+  const sockets = new Set();
+  const proxy = createServer((client) => {
+    client.pause();
+    sockets.add(client);
+    client.on("error", () => {});
+    setTimeout(() => {
+      const link = connect(Number(upstream.port), upstream.hostname);
+      sockets.add(link);
+      link.on("error", () => client.destroy());
+      client.pipe(link).pipe(client);
+      client.resume();
+    }, 4_000);
+  });
+  await once(proxy.listen(0, "127.0.0.1"), "listening");
+  t.after(() => { for (const socket of sockets) socket.destroy(); proxy.close(); });
+  const { session, faux, directory, alerts, errors } = await fixture(t, { setup: true,
+    beforeBind: useSharedDatabase(`ws://127.0.0.1:${proxy.address().port}`, server.credentials) });
+  assert.deepEqual(alerts.filter(([, level]) => level !== "info"), []);
+  await waitFor(async () => (await readFile(join(directory, "smart-mem.log"), "utf8").catch(() => "")).includes("shared.connected"), "the background connection");
+  const systems = [];
+  faux.setResponses(Array(4).fill(({ messages }) => { systems.push(getCurrentSystemPrompt(messages)); return fauxAssistantMessage("ok"); }));
+  await session.prompt("Is memory on?");
+  assert.match(systems[0], /Slow pin fixture/);
+  assert.deepEqual(alerts.filter(([message, level]) => level !== "info" || message.includes("shared database")), []);
   assert.deepEqual(errors, []);
 });
 

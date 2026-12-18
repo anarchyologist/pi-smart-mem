@@ -61,6 +61,8 @@ async function fallbackProgress<T>(ctx: ExtensionContext, title: string, action:
 }
 
 type ReviewRow = RunReport & { trigger: Trigger; status: string };
+// How long startup waits for the shared database before finishing the connection in the background.
+const startupWaitMs = 3_000;
 const sharedAccessReason = "Database access is unavailable with a shared database. Raw queries rely on the restricted capabilities of the local embedded engine, which a server does not apply.";
 const skipSummary = (count: number) => count ? ` · Skipped ${count} ${count === 1 ? "note" : "notes"}` : "";
 
@@ -76,6 +78,8 @@ export default function smartMemory(pi: ExtensionAPI): void {
   let target: DatabaseTarget = dbPath;
   let transcriptsReady = false;
   let remoteFailure: string | undefined;
+  // A slow first connection finishes in the background instead of delaying startup.
+  let connecting = false;
   let targetProblem: string | undefined;
   let retrying: Promise<void> | undefined;
   let offlineWarned = false;
@@ -167,6 +171,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
   function getStore() {
     if (activePreset) return store;
     if (targetProblem) throw new Error(targetProblem);
+    if (connecting) throw new Error("Smart Mem shared database is still connecting. Try again in a moment.");
     if (remoteFailure) throw new Error(`Smart Mem shared database is unavailable: ${remoteFailure}. It reconnects on a later prompt.`);
     throw new Error(lockProblem ?? `Smart Mem is not set up. Run /${commands.setup} in a main session`);
   }
@@ -180,6 +185,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
   }
   // Pins, injection, reviews and linking skip quietly while the shared server is unavailable.
   function memoryPaused(ctx: ExtensionContext) {
+    if (connecting) return true;
     const problem = remoteFailure ?? remote?.problem;
     if (problem) warnOffline(ctx, problem);
     return !!problem;
@@ -258,28 +264,44 @@ export default function smartMemory(pi: ExtensionAPI): void {
   }
 
   // Runs in the background so an unreachable server never delays a prompt. While the
-  // connection backs off this fails fast; afterwards it reconnects.
-  function retryShared(ctx: ExtensionContext) {
+  // connection backs off this fails fast; afterwards it reconnects. `pending` is a
+  // startup connection that outlasted the startup wait.
+  function retryShared(ctx: ExtensionContext, pending?: Promise<ModelPreset | undefined>) {
+    if (retrying && !pending) return;
     const current = remote;
     // A new session replaces the connection; a result from the old one no longer applies.
     const stale = () => remote !== current;
-    retrying ??= (async () => {
+    const run: Promise<void> = (async () => {
       try {
-        if (remoteFailure) {
-          const next = await openActivePreset(ctx);
+        if (pending || remoteFailure) {
+          const next = await (pending ?? openActivePreset(ctx));
           if (stale()) return;
           if (next) await bindProject(ctx);
           if (stale()) return;
           activePreset = next;
           remoteFailure = undefined;
+          connecting = false;
           panel.setActive(!!next);
         } else await store.embeddingSpace();
-      } catch { return; }
+      } catch (error) {
+        if (pending && !stale()) {
+          connecting = false;
+          remoteFailure = error instanceof Error ? error.message : String(error);
+          if (main && ctx.hasUI) warnOffline(ctx, remoteFailure);
+        }
+        return;
+      }
       if (stale()) return;
+      // Only a shown warning needs a matching all-clear.
+      const warned = offlineWarned;
       offlineWarned = false;
+      void log.write("shared.connected", {});
       await refreshCounts(ctx);
-      notify(ctx, "Smart Mem shared database connected");
-    })().finally(() => { retrying = undefined; });
+      if (warned) notify(ctx, "Smart Mem shared database connected");
+    })();
+    retrying = run;
+    // The session may end mid-retry; nothing from a stale one may surface.
+    void run.catch(() => {}).finally(() => { if (retrying === run) retrying = undefined; });
   }
 
   async function prepareSetup(ctx: ExtensionContext, current: ModelPreset | undefined, signal: AbortSignal) {
@@ -485,6 +507,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     activePreset = undefined;
     lockProblem = undefined;
     remoteFailure = undefined;
+    connecting = false;
     offlineWarned = false;
     transcriptsReady = false;
     if (hasPanel(ctx)) panel.mount(ctx.ui, false);
@@ -495,8 +518,9 @@ export default function smartMemory(pi: ExtensionAPI): void {
       return;
     }
     targetProblem = undefined;
-    await remote?.close();
+    const previous = remote;
     remote = undefined;
+    await previous?.close();
     // Without a known target, open no store: falling back to the local one would split memories.
     try { await openTarget(); }
     catch (error) {
@@ -510,11 +534,17 @@ export default function smartMemory(pi: ExtensionAPI): void {
         transcriptsReady = true;
       } catch (error) { reportError(ctx, error); }
     }
-    try { activePreset = await openActivePreset(ctx); }
+    const opening = openActivePreset(ctx);
+    try { activePreset = await (remote ? withDeadline(opening, startupWaitMs) : opening); }
     catch (error) {
       if (!remote) { reportError(ctx, error); return; }
-      remoteFailure = error instanceof Error ? error.message : String(error);
-      if (main && ctx.hasUI) warnOffline(ctx, remoteFailure);
+      if (error instanceof DOMException && error.name === "TimeoutError") {
+        connecting = true;
+        retryShared(ctx, opening);
+      } else {
+        remoteFailure = error instanceof Error ? error.message : String(error);
+        if (main && ctx.hasUI) warnOffline(ctx, remoteFailure);
+      }
     }
     panel.setActive(!!activePreset);
     if (activePreset) {
@@ -523,7 +553,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     }
     void log.write("session.start", { mode: ctx.mode, configured: !!activePreset, model: activePreset?.model, project, shared: !!remote });
     initial = ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === initialType);
-    if (!activePreset && !remoteFailure && main && ctx.hasUI) notify(ctx, `Smart Mem is not set up. Run /${commands.setup} to set it up.`, "warning");
+    if (!activePreset && !remoteFailure && !connecting && main && ctx.hasUI) notify(ctx, `Smart Mem is not set up. Run /${commands.setup} to set it up.`, "warning");
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
@@ -577,7 +607,10 @@ export default function smartMemory(pi: ExtensionAPI): void {
     } catch (error) { reportError(ctx, error); }
     finally {
       embeddings.close();
-      await remote?.close();
+      // Clearing it first makes a background connection from this session stale.
+      const closing = remote;
+      remote = undefined;
+      await closing?.close();
       if (!lockProblem) await log.write("session.shutdown", { reason: event.reason });
     }
   });
