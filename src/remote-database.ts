@@ -97,6 +97,10 @@ export class RemoteDatabase {
     this.#queryTimeoutMs = queryTimeoutMs;
   }
 
+  /** Installed once the session has opened or initialized a store. No caller
+   * may use a replacement connection until the same store checks pass. */
+  validateReconnect?: (db: Surreal) => Promise<void>;
+
   /** The last connection failure, until a later attempt succeeds. */
   get problem(): string | undefined { return this.#problem?.message; }
 
@@ -155,8 +159,9 @@ export class RemoteDatabase {
 
   async #connectWithin(deadline: AbortSignal): Promise<Surreal> {
     let credentials: RemoteCredentials;
-    try { credentials = await this.#credentials(); }
+    try { credentials = await abortable(this.#credentials(), deadline); deadline.throwIfAborted(); }
     catch (error) {
+      if (deadline.aborted) throw this.#connectionError(error, deadline);
       throw error instanceof SharedDatabaseError ? error : new SharedDatabaseError("Cannot read Smart Mem shared database credentials");
     }
     // The username is an identifier, often a common word, so it is not redacted.
@@ -174,6 +179,7 @@ export class RemoteDatabase {
       if (major(version) !== local) {
         throw new SharedDatabaseError(`Smart Mem shared database runs ${version.replace(/[^\w.-]/g, "")}; this Smart Mem requires SurrealDB ${local}.x`);
       }
+      if (this.validateReconnect) await abortable(this.validateReconnect(db), deadline);
       return db;
     } catch (error) {
       void db.close().catch(() => {});

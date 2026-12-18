@@ -10,7 +10,8 @@ const migrations = [
 ] as const;
 
 const schemaTable = "smart_schema";
-const schemaRecord = `${schemaTable}:current`;
+export const schemaRecord = `${schemaTable}:current`;
+export const schemaVersion = migrations.length;
 const setVersion = (version: number) => `
   DEFINE TABLE IF NOT EXISTS ${schemaTable} SCHEMAFULL;
   DEFINE FIELD IF NOT EXISTS version ON ${schemaTable} TYPE int;

@@ -258,12 +258,13 @@ Use `ws://` only on a private, encrypted network such as Tailscale or WireGuard.
 
 ### Connect each machine
 
-Open `/psm-settings` → **Shared database** → **Use a shared server**, then enter the URL (for example `ws://memory-server:8000`), the namespace username and the password. Smart Mem tests the connection before saving. The URL goes in `settings.json`; the username and password go in `shared-database-credentials.json` next to it, readable only by you. Run `/reload` to switch the session.
+Open `/psm-settings` → **Shared database** → **Use a shared server**, then enter the URL (for example `ws://memory-server:8000`), the namespace username and the password. Smart Mem tests the connection before saving. The URL goes in `settings.json`; the username and password go in `shared-database-credentials.json` next to it, readable only by you. Saved credentials are tied to the server URL. Run `/reload` in each open session to switch servers.
 
 Every machine must use the same embedding model, since the server keeps one vector index. To go back to the local store, choose **Use the local database** and run `/reload`; memories saved on the server stay there.
 
 With a shared server:
 
+- **A slow connection** can delay startup by up to three seconds, including project registration. After that, Smart Mem finishes connecting in the background. On reconnect it checks the schema, embedding model and dimensions before using the server.
 - **If the server is unreachable,** Pi still starts and session search still works. Smart Mem warns once, pauses pins, recall, background reviews and linking, and memory tools return an error. It retries on later prompts. Nothing is written to the local store in the meantime.
 - **Direct database access is off,** since that feature relies on the embedded engine's permissions.
 - **Destructive operations are blocked:** changing the embedding model, rebuilding the store and forced Hermes imports would affect every machine.

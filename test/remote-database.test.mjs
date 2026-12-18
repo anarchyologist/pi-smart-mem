@@ -78,6 +78,18 @@ test("closing cancels a connection attempt that is still in flight", { timeout: 
   await assert.rejects(pending, (error) => assertSafe(error, /connection is closed/));
 });
 
+test("closing while reading credentials never starts a late connection", async () => {
+  const reading = Promise.withResolvers();
+  let called = false;
+  const remote = new RemoteDatabase(url, () => reading.promise, { connect: async () => { called = true; return fakeClient(); } });
+  const pending = remote.run(async () => 1);
+  const closing = remote.close();
+  reading.resolve(credentials);
+  await assert.rejects(pending, /connection is closed/);
+  await closing;
+  assert.equal(called, false);
+});
+
 test("remote failures are sanitized: credentials, unreachable servers, versions and query errors", async (t) => {
   await t.test("rejected credentials", async () => {
     const { remote } = harness(async () => { throw new NotAllowedError({ kind: "NotAllowed", message: `bad ${credentials.password} for ${url}` }); });

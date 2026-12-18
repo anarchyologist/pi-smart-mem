@@ -2116,6 +2116,83 @@ for (const initialized of [true, false]) test(`a shared database slower than the
   assert.deepEqual(errors, []);
 });
 
+const realServer = { skip: surrealBin ? false : "needs PSM_TEST_SURREAL_BIN", timeout: 30_000 };
+async function initializedServer(t, port, credentials) {
+  const server = await startServer(port, credentials);
+  t.after(() => server.stop());
+  const remote = new RemoteDatabase(server.url, async () => server.credentials);
+  t.after(() => remote.close());
+  const { model, dimensions } = models[0];
+  await new MemoryStore(undefined, remote).initialize({ model, dimensions });
+  return { server, remote };
+}
+
+async function proxyFixture(t, relay) {
+  const port = await freePort();
+  const { server } = await initializedServer(t, port);
+  const sockets = new Set();
+  const proxy = createServer((client) => {
+    const link = connect(port, "127.0.0.1");
+    sockets.add(client); sockets.add(link);
+    client.on("error", () => link.destroy()); link.on("error", () => client.destroy());
+    client.pipe(link);
+    link.on("data", (chunk) => relay(chunk, client, link));
+  });
+  await once(proxy.listen(0, "127.0.0.1"), "listening");
+  t.after(() => { for (const socket of sockets) socket.destroy(); proxy.close(); });
+  return fixture(t, { setup: true,
+    beforeBind: useSharedDatabase(`ws://127.0.0.1:${proxy.address().port}`, server.credentials) });
+}
+
+test("shared startup hands slow project registration to the background", realServer, async (t) => {
+  let resume;
+  const { directory, cwd } = await proxyFixture(t, (chunk, client, link) => {
+    if (!resume && chunk.includes("smart_project")) {
+      link.pause();
+      resume = () => { client.write(chunk); link.resume(); };
+    } else client.write(chunk);
+  });
+  await waitFor(() => resume, "the held project response");
+  resume();
+  await waitFor(async () => (await readFile(join(directory, "smart-mem.log"), "utf8").catch(() => "")).includes("shared.connected"), "background registration");
+  assert.ok(await readFile(join(cwd, ".pi", "smart-mem-id"), "utf8"));
+});
+
+test("a silent shared pin read pauses reviews and the next prompt does not wait for pins", realServer, async (t) => {
+  const held = [];
+  let silent = false;
+  const { session, faux, alerts, directory } = await proxyFixture(t, (chunk, client) => {
+    if (silent) held.push(() => client.write(chunk));
+    else client.write(chunk);
+  });
+  silent = true;
+  faux.setResponses(Array(5).fill(fauxAssistantMessage("ok")));
+  await session.prompt("Remember this: use fixtures for regression checks.");
+  const start = Date.now();
+  await session.prompt("Still chatting?");
+  assert.ok(Date.now() - start < 2_500, "another pin read held up the prompt");
+  assert.equal(alerts.filter(([message]) => message.includes("shared database unavailable")).length, 1);
+  assert.doesNotMatch(await readFile(join(directory, "smart-mem.log"), "utf8"), /review.start/);
+  silent = false;
+  for (const send of held) send();
+  await waitFor(() => alerts.some(([message]) => message === "Smart Mem shared database connected"), "recovery after a silent pin query");
+});
+
+for (const change of ["schema", "model"]) test(`a shared reconnect rejects a changed ${change} before reading pins`, realServer, async (t) => {
+  const port = await freePort();
+  const { server } = await initializedServer(t, port);
+  const { session, faux, alerts } = await fixture(t, { setup: true, beforeBind: useSharedDatabase(server.url, server.credentials) });
+  await server.stop();
+  const { remote } = await initializedServer(t, port, server.credentials);
+  await remote.run((db) => db.query(change === "schema" ? "UPDATE smart_schema:current SET version = 999" : "UPDATE mem_config:embedding SET model = 'changed'").collect());
+  await new Archive(remote, undefined, join(tmpdir(), "unused")).pin("global", "Incompatible pin");
+  const systems = [];
+  faux.setResponses([({ messages }) => { systems.push(getCurrentSystemPrompt(messages)); return fauxAssistantMessage("ok"); }]);
+  await session.prompt("Is memory on?");
+  assert.equal(systems[0].includes("Incompatible pin"), false);
+  await waitFor(() => alerts.some(([message]) => message.includes(change === "schema" ? "newer" : "embedding model")), "incompatible store warning");
+});
+
 test("with a shared server, Pi reads pins and saves skills remotely while transcripts stay local", { skip: surrealBin ? false : "needs PSM_TEST_SURREAL_BIN" }, async (t) => {
   const server = await startServer(await freePort());
   t.after(() => server.stop());

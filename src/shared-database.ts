@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { Surreal } from "surrealdb";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { MemoryStore } from "./memory-store.ts";
+import { MemoryStore, type EmbeddingSpace } from "./memory-store.ts";
+import { schemaRecord, schemaVersion } from "./schema-migrations.ts";
 import { RemoteDatabase, SharedDatabaseError, type RemoteCredentials } from "./remote-database.ts";
 import type { SettingsFile } from "./settings.ts";
 
@@ -44,6 +46,20 @@ async function writeSharedCredentials(directory: string, url: string, credential
     await writeFile(temp, JSON.stringify({ url, credentials }) + "\n", { mode: 0o600, flag: "wx" });
     await rename(temp, join(directory, credentialsFile));
   } finally { await rm(temp, { force: true }); }
+}
+
+// A server can be upgraded or restored while the session is disconnected.
+export async function checkSharedStore(db: Surreal, expected: EmbeddingSpace): Promise<void> {
+  const [version, space] = await db.query<[number | undefined, EmbeddingSpace | undefined]>(
+    `SELECT VALUE version FROM ONLY ${schemaRecord}; SELECT model, dimensions FROM ONLY mem_config:embedding;`);
+  if (version !== schemaVersion) {
+    throw new SharedDatabaseError(typeof version === "number" && version > schemaVersion
+      ? "Smart Mem shared database schema is newer than supported. Update Smart Mem."
+      : "Smart Mem shared database schema changed. Run /reload before continuing.");
+  }
+  if (space?.model !== expected.model || space.dimensions !== expected.dimensions) {
+    throw new SharedDatabaseError("Smart Mem shared database embedding model or dimensions changed. Run /reload before continuing.");
+  }
 }
 
 export async function testSharedDatabase(url: string, credentials: RemoteCredentials, options?: ConstructorParameters<typeof RemoteDatabase>[2]): Promise<string> {
