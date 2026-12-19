@@ -78,7 +78,7 @@ async function createMarker(path: string, id: string): Promise<void> {
   } finally { await rm(temp, { force: true }); }
 }
 
-export async function resolveProject(cwd: string, dbPath: string): Promise<string> {
+export async function resolveProject(cwd: string, dbPath: string, signal?: AbortSignal): Promise<string> {
   const { root, origin } = await locate(cwd);
   const markerPath = join(root, ".pi", "smart-mem-id");
   const remote = origin ? new RecordId("smart_project_remote", originKey(origin, root)) : undefined;
@@ -107,5 +107,5 @@ export async function resolveProject(cwd: string, dbPath: string): Promise<strin
         COMMIT TRANSACTION;`, { id: new RecordId("smart_project", marker ?? project), remote, project });
     }
     return project;
-  });
+  }, signal);
 }

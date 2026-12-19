@@ -65,6 +65,9 @@ export default function smartMemory(pi: ExtensionAPI): void {
   const dbPath = join(directory, "db");
   const main = process.env.PI_SUBAGENT_CHILD !== "1";
   let activePreset: ModelPreset | undefined;
+  const initializing = new Error("Smart Mem database is still initializing");
+  let startupError: unknown;
+  let pins: string[] = [];
   let lockProblem: string | undefined;
   let project: string | undefined;
   let store = new MemoryStore(project, dbPath);
@@ -106,10 +109,17 @@ export default function smartMemory(pi: ExtensionAPI): void {
   }
   const reportError = (ctx: ExtensionContext, error: unknown, timeoutMs?: number) => notify(ctx, `Smart Mem: ${String(error)}`, "error", String(error), timeoutMs);
   const jobs = new JobQueue((titles) => panel.setQueued(titles), (error) => { if (activeContext) reportError(activeContext, error); });
-  async function refreshCounts(ctx: ExtensionContext) {
+  async function refreshCounts(ctx: ExtensionContext, signal?: AbortSignal) {
     if (!panel.mounted || !activePreset) return;
-    try { panel.setCounts(await store.inventory()); }
-    catch (error) { reportError(ctx, error); }
+    try { panel.setCounts(await store.inventory(signal)); }
+    catch (error) { if (!signal?.aborted) reportError(ctx, error); }
+  }
+  async function refreshPins(ctx: ExtensionContext) {
+    pins = [];
+    try {
+      const loaded = await archive.pins(jobs.signal);
+      if (!jobs.signal.aborted) pins = loaded;
+    } catch (error) { if (!jobs.signal.aborted) reportError(ctx, error); }
   }
   async function progress<T>(ctx: ExtensionContext, title: string, action: (report: Progress) => Promise<T>): Promise<T> {
     void log.write("operation.start", { title });
@@ -153,7 +163,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
   let lastContext: { projected: Message[]; actual: Message[] } | undefined;
 
   function getStore() {
-    if (!activePreset) throw new Error(lockProblem ?? `Smart Mem is not set up. Run /${commands.setup} in a main session`);
+    if (!activePreset) throw startupError ?? new Error(lockProblem ?? `Smart Mem is not set up. Run /${commands.setup} in a main session`);
     return store;
   }
   function getArchive() { getStore(); return archive; }
@@ -167,7 +177,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     return space && preset(space.model);
   }
 
-  async function openActivePreset(ctx: ExtensionContext, signal?: AbortSignal) {
+  async function openActivePreset(ctx: ExtensionContext, signal?: AbortSignal, source: "command" | "startup" = "command") {
     let activity: Activity | undefined;
     let applied: number | undefined;
     let pending: { from: number; to: number } | undefined;
@@ -179,6 +189,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
         activity ??= begin(ctx, "Upgrading Smart Mem database");
         activity?.update(`Schema ${from} → ${to}`);
       } });
+      if (source === "startup") signal?.throwIfAborted();
       if (applied !== undefined) {
         const message = `Smart Mem database upgraded to schema ${applied}`;
         if (activity) activity.finish(message);
@@ -186,13 +197,15 @@ export default function smartMemory(pi: ExtensionAPI): void {
       }
       return model;
     } catch (error) {
-      await log.write(pending ? "schema.migration.failed" : "schema.open_failed", { ...pending, error: String(error) }, "error");
+      if (source !== "startup" || !signal?.aborted) {
+        await log.write(pending ? "schema.migration.failed" : "schema.open_failed", { ...pending, error: String(error) }, "error");
+      }
       throw error;
     } finally { activity?.clear(); }
   }
 
   async function embed(text: string, query = false, signal?: AbortSignal) {
-    if (!activePreset) throw new Error("Smart Mem is not set up");
+    if (!activePreset) throw startupError ?? new Error(lockProblem ?? "Smart Mem is not set up");
     return embeddings.run(async (worker) => {
       const model = await readActivePreset();
       if (!model) throw new Error("Smart Mem is not set up");
@@ -206,12 +219,14 @@ export default function smartMemory(pi: ExtensionAPI): void {
   const reviewTools = tools.filter(({ name }) => name !== toolNames.skillSave && name !== toolNames.skillRemove);
   registerTools(pi, main ? tools : reviewTools);
 
-  async function bindProject(ctx: ExtensionContext) {
-    try { project = await resolveProject(ctx.cwd, dbPath); }
-    catch (error) {
-      project = undefined;
+  async function bindProject(ctx: ExtensionContext, signal?: AbortSignal) {
+    const resolved = await resolveProject(ctx.cwd, dbPath, signal).catch((error) => {
+      signal?.throwIfAborted();
       reportError(ctx, error);
-    }
+      return undefined;
+    });
+    signal?.throwIfAborted();
+    project = resolved;
     store = new MemoryStore(project, dbPath);
     archive = new Archive(dbPath, project);
   }
@@ -247,7 +262,10 @@ export default function smartMemory(pi: ExtensionAPI): void {
         });
       } else if (!current) await store.initialize(space, signal);
       signal.throwIfAborted();
-      if (!activePreset) await bindProject(ctx);
+      if (!activePreset) {
+        await bindProject(ctx);
+        await refreshPins(ctx);
+      }
       signal.throwIfAborted();
       activePreset = next;
       panel.setActive(true);
@@ -301,7 +319,8 @@ export default function smartMemory(pi: ExtensionAPI): void {
     if (trigger === "initial") initialPending = true;
     void jobs.enqueue({ title: injectionTitle, run: async (signal) => {
       try {
-        const addition = await progress(ctx, injectionTitle, () => selectInjection(ctx, settings, messages, { modelContext, signal }));
+        const select = () => selectInjection(ctx, settings, messages, { modelContext, signal });
+        const addition = hasPanel(ctx) ? await progress(ctx, injectionTitle, select) : await select();
         signal.throwIfAborted();
         if (trigger === "initial") {
           pi.appendEntry(initialType);
@@ -314,7 +333,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     } });
   }
 
-  async function selectInjection(ctx: ExtensionContext, settings: Settings, messages: Message[], queued?: { modelContext: ModelContext; signal: AbortSignal; manual?: true }) {
+  async function selectInjection(ctx: ExtensionContext, settings: Settings, messages: Message[], queued: { modelContext: ModelContext; signal: AbortSignal; manual?: true }) {
     const ids: string[] = [];
     let submitted = false;
     const available = tools.filter(({ name }) => lookupNames.includes(name));
@@ -323,17 +342,17 @@ export default function smartMemory(pi: ExtensionAPI): void {
       return { value: { selected: ids.length } };
     });
     const task = [prompt(settings, "precedence"), prompt(settings, "injection")].join("\n\n");
-    const report = await runModel(queued?.modelContext ?? ctx, messages, task, [...available, selection], { settings, signal: queued?.signal ?? ctx.signal, done: () => submitted });
-    if (!submitted || (queued?.manual && !ids.length)) {
+    const report = await runModel(queued.modelContext, messages, task, [...available, selection], { settings, signal: queued.signal, done: () => submitted });
+    if (!submitted || (queued.manual && !ids.length)) {
       const failure = report.calls.find(({ isError }) => isError);
       if (failure) throw new Error(`${failure.name}: ${String(failure.result).split("\n\nReceived arguments:\n", 1)[0]}`);
     }
-    const notes = await getStore().readMany(ids, queued?.signal);
-    queued?.signal.throwIfAborted();
+    const notes = await getStore().readMany(ids, queued.signal);
+    queued.signal.throwIfAborted();
     const { kept, overflow } = injectionText(notes.map(({ text }) => text));
     if (overflow) notify(ctx, "Memory injection exceeded 32 KiB. Remaining notes were not injected.", "warning");
-    else if (hasPanel(ctx) && (kept.length || !queued?.manual)) panel.notice(kept.length ? `Injected ${kept.length} saved ${kept.length === 1 ? "memory" : "memories"}` : "No relevant memories selected");
-    void log.write("injection.finish", { selected: kept.length, overflow, manual: queued?.manual, submitted });
+    else if (hasPanel(ctx) && (kept.length || !queued.manual)) panel.notice(kept.length ? `Injected ${kept.length} saved ${kept.length === 1 ? "memory" : "memories"}` : "No relevant memories selected");
+    void log.write("injection.finish", { selected: kept.length, overflow, manual: queued.manual, submitted });
     if (!kept.length) return undefined;
     return { customType: injectedType, content: `${prompt(settings, "injected")}\n\n${kept.join("\n\n")}`, display: false };
   }
@@ -401,16 +420,19 @@ export default function smartMemory(pi: ExtensionAPI): void {
     return row;
   }
 
-  async function indexCurrent(ctx: ExtensionContext) {
+  async function indexCurrent(ctx: ExtensionContext, signal?: AbortSignal) {
     const path = ctx.sessionManager.getSessionFile();
     if (!path) return;
     const entries = ctx.sessionManager.getEntries();
     const header = ctx.sessionManager.getHeader();
-    if (!header || entries.length <= indexed || !await stat(path).then(() => true, isMissing)) return;
+    const start = indexed;
     const end = entries.length;
-    await archive.index(path, [header, ...entries.slice(indexed, end)]);
-    void log.write("transcript.index", { entries: end - indexed });
-    indexed = end;
+    if (!header || end <= start || !await stat(path).then(() => true, isMissing)) return;
+    await archive.index(path, [header, ...entries.slice(start, end)], signal);
+    signal?.throwIfAborted();
+    void log.write("transcript.index", { entries: end - start });
+    // Overlapping runs upsert the same entry IDs; never move the cursor back.
+    indexed = Math.max(indexed, end);
   }
 
   pi.on("session_start", async (_event, ctx) => {
@@ -424,17 +446,28 @@ export default function smartMemory(pi: ExtensionAPI): void {
       if (main && ctx.hasUI) present(ctx, lockProblem, "warning");
       return;
     }
-    try { activePreset = await openActivePreset(ctx); }
-    catch (error) { reportError(ctx, error); return; }
-    panel.setActive(!!activePreset);
-    if (activePreset) {
-      await bindProject(ctx);
-      await refreshCounts(ctx);
-    }
-    void log.write("session.start", { mode: ctx.mode, configured: !!activePreset, model: activePreset?.model, project });
     initial = ctx.sessionManager.getEntries().some((entry) => entry.type === "custom" && entry.customType === initialType);
-    if (!activePreset && main && ctx.hasUI) notify(ctx, `Smart Mem is not set up. Run /${commands.setup} to set it up.`, "warning");
+    startupError = initializing;
+    void initialize(ctx).catch((error) => {
+      if (jobs.signal.aborted) return;
+      startupError = error;
+      reportError(ctx, error);
+    });
   });
+
+  async function initialize(ctx: ExtensionContext) {
+    const model = await openActivePreset(ctx, jobs.signal, "startup");
+    if (model) await bindProject(ctx, jobs.signal);
+    startupError = undefined;
+    activePreset = model;
+    panel.setActive(!!model);
+    if (model) {
+      await refreshPins(ctx);
+      await refreshCounts(ctx, jobs.signal);
+      if (jobs.signal.aborted) return;
+    } else if (main && ctx.hasUI) notify(ctx, `Smart Mem is not set up. Run /${commands.setup} to set it up.`, "warning");
+    void log.write("session.start", { mode: ctx.mode, configured: !!model, model: model?.model, project });
+  }
 
   pi.on("before_agent_start", async (event, ctx) => {
     activeContext = ctx;
@@ -445,7 +478,6 @@ export default function smartMemory(pi: ExtensionAPI): void {
     const settings = await file.read();
     debugDatabaseQueries = settings.debugLogging;
     if (!activePreset) return;
-    const pins = await archive.pins();
     const active = new Set(pi.getActiveTools());
     const memoryExposed = tools.some(({ name }) => active.has(name));
     const guidance = memoryExposed ? [prompt(settings, "precedence"), prompt(settings, "recall"), prompt(settings, "write")] : [];
@@ -494,7 +526,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     } else if (hasPanel(ctx)) toolActivity.set(event.toolCallId, panel.begin(event.toolName));
   });
   const inventoryTools = new Set([toolNames.memoryAdd, toolNames.memoryRemove, toolNames.skillSave, toolNames.skillRemove]);
-  pi.on("tool_execution_end", async (event, ctx) => {
+  pi.on("tool_execution_end", (event, ctx) => {
     const database = isDatabaseTool(event.toolName);
     if (lockProblem || (!database && !exposedNames.has(event.toolName))) return;
     const saved = event.result?.details?.saved === true;
@@ -509,7 +541,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     }
     toolActivity.get(event.toolCallId)?.finish(`${event.toolName} · ${status}`, event.isError ? "error" : "info", detail);
     toolActivity.delete(event.toolCallId);
-    if (saved && inventoryTools.has(event.toolName)) await refreshCounts(ctx);
+    if (saved && inventoryTools.has(event.toolName)) void refreshCounts(ctx, jobs.signal);
   });
 
   if (!main) return;
@@ -553,24 +585,13 @@ export default function smartMemory(pi: ExtensionAPI): void {
     turns++;
     if (event.message.role === "assistant") calls += event.message.content.filter((part) => part.type === "toolCall").length;
     if (initial || initialPending || ctx.signal?.aborted) return;
-    const entries = [];
     try {
       const settings = await file.read();
       const chat = ctx.sessionManager.getBranch().filter((entry) => entry.type === "message" && isConversation(entry.message));
       if (chat.length >= settings.initialMessages && !ctx.signal?.aborted) {
-        const messages = withActiveContext(event.context.llmMessages);
-        if (ctx.mode === "tui") {
-          queueInjection(ctx, settings, messages, "initial");
-          return;
-        }
-        const addition = await selectInjection(ctx, settings, messages);
-        ctx.signal?.throwIfAborted();
-        initial = true;
-        entries.push({ type: "custom" as const, customType: initialType });
-        if (addition) entries.push({ type: "custom_message" as const, ...addition });
+        queueInjection(ctx, settings, withActiveContext(event.context.llmMessages), "initial");
       }
     } catch (error) { reportError(ctx, error); }
-    return { entries };
   });
 
   pi.on("session_before_compact", async (_event, ctx) => {
@@ -583,20 +604,14 @@ export default function smartMemory(pi: ExtensionAPI): void {
     if (!activePreset || !ctx.sessionManager.getEntries().some((e) => e.type === "custom_message" && e.customType === injectedType)) return;
     try {
       const settings = await file.read();
-      const messages = projected(ctx);
-      if (ctx.mode === "tui") {
-        queueInjection(ctx, settings, messages, "compaction");
-        return;
-      }
-      const addition = await selectInjection(ctx, settings, messages);
-      if (addition) pi.sendMessage(addition, { triggerTurn: false });
+      queueInjection(ctx, settings, projected(ctx), "compaction");
     } catch (error) { reportError(ctx, error); }
   });
   pi.on("agent_settled", async (event, ctx) => {
     if (!activePreset) return;
     try {
       if (deferredImportIndex) deferredImportIndex.pending = true;
-      else await indexCurrent(ctx).catch((error) => reportError(ctx, error));
+      else void indexCurrent(ctx, jobs.signal).catch((error) => { if (!jobs.signal.aborted) reportError(ctx, error); });
       const settings = await file.read();
       const due = !event.aborted && (turns >= settings.periodicTurns || calls >= settings.periodicCalls);
       if (pending.length || due) {
@@ -660,6 +675,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
               notify(ctx, `Pin no longer available in ${pin.scope} scope`, "warning");
               return;
             }
+            await refreshPins(ctx);
             await refreshCounts(ctx);
             notify(ctx, `Removed ${pin.scope} pin`);
           },
@@ -683,6 +699,10 @@ export default function smartMemory(pi: ExtensionAPI): void {
       const argument = args.trim();
       const noticeMs = 60_000;
       if (argument && argument !== "force") { reportError(ctx, new Error(`Use /${commands.migrateHermes} [force]`), noticeMs); return; }
+      if (startupError === initializing) {
+        reportError(ctx, new Error(`Wait for Smart Mem initialization to finish, then run /${commands.migrateHermes} again.`), noticeMs);
+        return;
+      }
       const force = argument === "force";
       const background = ctx.mode === "tui" && !force;
       await runManualJob(ctx, background ? "background" : "foreground", async (signal) => {
@@ -732,6 +752,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
           complete: async ({ source, result }, signal) => {
             await bindProject(ctx);
             if (signal.aborted) return;
+            await refreshPins(ctx);
             await refreshCounts(ctx);
             if (signal.aborted) return;
             const summary = `Imported ${source.memories.length} memories, ${source.skills.length} skills, and ${source.pins.length} pins across global scope and ${result.projects} projects`;
@@ -896,6 +917,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
         const text = scope === "global" ? value.slice(6).trim() : value;
         if (!text) throw new Error(`Use /${commands.pin} <text> or /${commands.pin} global <text>`);
         await getArchive().pin(scope, text);
+        await refreshPins(ctx);
         await refreshCounts(ctx);
         notify(ctx, `Saved ${scope} pin`, "info", text);
       } catch (error) { reportError(ctx, error); }

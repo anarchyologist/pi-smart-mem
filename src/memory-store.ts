@@ -134,7 +134,7 @@ export class MemoryStore {
     }, upgrade?.signal);
   }
 
-  async inventory(): Promise<ScopedInventory> {
+  async inventory(signal?: AbortSignal): Promise<ScopedInventory> {
     type Counts = { project?: string; total: number }[];
     return this.#use(async (db) => {
       const [memories, skills, pins] = await db.query<[Counts, Counts, Counts]>(
@@ -146,7 +146,7 @@ export class MemoryStore {
         return { memories: count(memories), skills: count(skills), pins: count(pins) };
       };
       return { project: this.#project === undefined ? undefined : forProject(this.#project), global: forProject() };
-    });
+    }, signal);
   }
 
   async hasStoredData(signal?: AbortSignal): Promise<boolean> {

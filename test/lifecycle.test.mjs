@@ -22,7 +22,7 @@ import { prompts, SettingsFile } from "../src/settings.ts";
 
 const hermesNames = ["memory_add", "memory_replace", "memory_remove", "session_search", "memory_search"];
 
-async function fixture(t, { child = false, setup = false, empty = false, hermes = false, mode = "rpc", setWidget = () => {}, select, custom, confirm = false, fauxModels, beforeBind, nativeWorker = false } = {}) {
+async function fixture(t, { child = false, setup = false, empty = false, hermes = false, mode = "rpc", setWidget = () => {}, select, custom, confirm = false, fauxModels, beforeBind, missingLockBackend = false, nativeWorker = false } = {}) {
   const cwd = await mkdtemp(join(tmpdir(), "smart-mem-pi-"));
   const agentDir = join(cwd, "agent");
   const directory = join(agentDir, "pi-smart-mem");
@@ -33,6 +33,8 @@ async function fixture(t, { child = false, setup = false, empty = false, hermes 
     if (boundSession) {
       await boundSession.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
       boundSession.dispose();
+      // Shutdown cancels lock waiters, but an embedded transaction already holding the lock must close before removal.
+      if (!missingLockBackend) await withFileLock(join(directory, "db.lock"), async () => {});
     }
     if (nativeWorker) {
       const logPath = join(directory, "smart-mem.log");
@@ -98,6 +100,7 @@ async function fixture(t, { child = false, setup = false, empty = false, hermes 
   };
   await beforeBind?.(cwd);
   await session.bindExtensions({ mode, uiContext: ui, onError: (error) => errors.push(error) });
+  if (!missingLockBackend) await waitForStartup(directory);
   return { session, note, archive, faux, alerts, errors, sessionManager, store, directory, dialogs, cwd };
 }
 
@@ -159,6 +162,20 @@ async function waitFor(check, description) {
 }
 const waitForReviews = (manager, count) => waitFor(() => rows(manager).length >= count, `${count} review rows`);
 
+async function startupCount(directory) {
+  const log = await readFile(join(directory, "smart-mem.log"), "utf8").catch((error) => {
+    if (error.code !== "ENOENT") throw error;
+    return "";
+  });
+  return log.split('"event":"session.start"').length - 1;
+}
+const waitForStartup = (directory, count = 1) => waitFor(async () => await startupCount(directory) >= count, "background startup");
+async function reloadReady(session, directory) {
+  const count = await startupCount(directory);
+  await session.reload();
+  await waitForStartup(directory, count + 1);
+}
+
 test("unconfigured startup warns without opening the picker; setup command asks before creating storage", async (t) => {
   const { session, dialogs, directory, alerts, errors, faux } = await fixture(t, { setup: true, nativeWorker: true });
   assert.deepEqual(session.extensionRunner.getRegisteredCommands().map(({ name }) => name).sort(), [
@@ -178,12 +195,31 @@ test("unconfigured startup warns without opening the picker; setup command asks 
   assert.deepEqual(errors, []);
 });
 
+test("unconfigured search keeps its original error", async (t) => {
+  const { session } = await fixture(t, { setup: true });
+  const search = session.extensionRunner.getToolDefinition("psm_memory_search");
+  await assert.rejects(search.execute("search", { query: "fixture" }), { message: "Smart Mem is not set up" });
+});
+
+test("canceled manual imports still log the database open failure", async (t) => {
+  const { session, directory } = await fixture(t, { setup: true });
+  const runner = session.extensionRunner;
+  const source = join(directory, "..", "pi-hermes-memory");
+  await mkdir(source);
+  await writeFile(join(source, "STANDING.md"), "- Import fixture\n");
+  await mkdir(join(directory, "db"));
+  const signal = AbortSignal.abort(new Error("Canceled manual import"));
+  await runner.getCommand("psm-migrate-hermes").handler("", { ...runner.createContext(), signal, waitForIdle: async () => {} });
+  const log = (await readFile(join(directory, "smart-mem.log"), "utf8")).trim().split("\n").map(JSON.parse);
+  assert.ok(log.some(({ event, error }) => event === "schema.open_failed" && error === "Error: Canceled manual import"));
+});
+
 test("missing Linux flock warns at startup without blocking Pi or the settings menu", { skip: process.platform !== "linux" }, async (t) => {
   const path = process.env.PATH;
   t.after(() => { process.env.PATH = path; });
   const menus = [];
   const { session, directory, alerts, errors, faux } = await fixture(t, {
-    setup: true, beforeBind: (cwd) => { process.env.PATH = cwd; },
+    setup: true, missingLockBackend: true, beforeBind: (cwd) => { process.env.PATH = cwd; },
     select: async (title) => { menus.push(title); return undefined; },
   });
   const warning = "Smart Mem requires flock from util-linux. Install it or add it to PATH.";
@@ -200,6 +236,50 @@ test("missing Linux flock warns at startup without blocking Pi or the settings m
   assert.deepEqual(errors, []);
 });
 
+test("a held database lock does not block startup, chat, or panel refresh callbacks", { timeout: 10000 }, async (t) => {
+  let panel;
+  const { session, directory, faux, note, errors, archive, sessionManager } = await fixture(t, { mode: "tui", setWidget: (_key, build) => {
+    panel = build?.({ requestRender() {} }, { fg: (_color, text) => text });
+  } });
+  const lock = join(directory, "db.lock");
+  await new SettingsFile(directory).update({ initialMessages: 100, periodicTurns: 100 });
+  const prompts = [];
+  const chat = ({ messages }) => { prompts.push(getCurrentSystemPrompt(messages)); return fauxAssistantMessage("Chat response"); };
+  faux.setResponses([
+    ({ messages }) => {
+      prompts.push(getCurrentSystemPrompt(messages));
+      return fauxAssistantMessage(fauxToolCall("psm_memory_read", { id: note.id }));
+    },
+    ({ messages }) => {
+      const result = messages.findLast(({ role }) => role === "toolResult");
+      assert.equal(result.isError, true);
+      assert.match(contentText(result.content), /still initializing/);
+      return fauxAssistantMessage("Not ready");
+    }, chat, chat,
+  ]);
+  await withFileLock(lock, async () => {
+    await session.reload();
+    await session.prompt("/psm-migrate-hermes");
+    assert.match(panel.render(180).join("\n"), /Wait for Smart Mem initialization to finish, then run \/psm-migrate-hermes again/);
+    await session.prompt("Remember this: earlyfixture");
+    assert.doesNotMatch(prompts[0], /Standing pin fixture|Recall prompt fixture/);
+    assert.equal(faux.state.callCount, 2);
+    await session.reload();
+  });
+  await waitForStartup(directory, 2);
+  await withFileLock(lock, async () => {
+    await session.extensionRunner.emit({ type: "tool_execution_end", toolName: "psm_memory_remove", toolCallId: "fixture", isError: false, result: { details: { saved: true } } });
+    await session.prompt("lockedchatfixture");
+    await session.prompt("Still chatting");
+  });
+  for (const prompt of prompts.slice(1)) assert.match(prompt, /Standing pin fixture/);
+  assert.equal(faux.state.callCount, 4);
+  assert.deepEqual(rows(sessionManager), []);
+  await waitFor(async () => (await archive.searchTranscripts("lockedchatfixture")).length === 1, "background transcript indexing");
+  assert.equal(await startupCount(directory), 2);
+  assert.deepEqual(errors, []);
+});
+
 test("startup displays and logs database upgrades, and blocks unsupported schemas", async (t) => {
   let render;
   const frames = [];
@@ -211,11 +291,11 @@ test("startup displays and logs database upgrades, and blocks unsupported schema
   const path = join(directory, "db");
   const query = (sql) => withDatabase(path, false, (db) => db.query(sql).collect());
   await query("UPDATE smart_schema:current SET version = 3;");
-  await session.reload();
+  await reloadReady(session, directory);
   assert.ok(frames.some((frame) => frame.includes("Schema 3 → 4")), JSON.stringify(frames));
   assert.match(render(), /Smart Mem database upgraded to schema 4/);
   assert.deepEqual(await store.read(note.id), note);
-  await session.reload();
+  await reloadReady(session, directory);
   assert.doesNotMatch(render(), /database upgraded/);
   const log = async () => (await readFile(join(directory, "smart-mem.log"), "utf8")).trim().split("\n").map(JSON.parse);
   assert.deepEqual((await log()).filter(({ event }) => event.startsWith("schema.migration.")).map(({ event, from, to }) => ({ event, from, to })), [
@@ -224,11 +304,23 @@ test("startup displays and logs database upgrades, and blocks unsupported schema
   ]);
   await query("UPDATE smart_schema:current SET version = 5;");
   await session.reload();
+  await waitFor(() => render().includes("schema 5 is newer"), "startup error");
   assert.match(render(), /^🧠 ····  Not set up/);
   assert.match(render(), /schema 5 is newer than supported schema 4/);
   assert.ok((await log()).some(({ event, error }) => event === "schema.open_failed" && error.includes("schema 5")));
   await session.prompt("/psm-consolidate global");
   assert.equal(faux.state.callCount, 0);
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("psm_memory_search", { query: "fixture" })),
+    ({ messages }) => {
+      const result = messages.findLast(({ role }) => role === "toolResult");
+      assert.equal(result.isError, true);
+      assert.match(contentText(result.content), /schema 5 is newer than supported schema 4/);
+      return fauxAssistantMessage("Chat still works");
+    },
+  ]);
+  await session.prompt("Remember this: invalid schema fixture");
+  assert.equal(faux.state.callCount, 2);
   assert.deepEqual(await store.read(note.id), note);
   assert.deepEqual(errors, []);
 });
@@ -307,7 +399,7 @@ test("database access switches live, logs calls without leaking SQL by default, 
   assert.ok(!available.includes(name));
   assert.deepEqual(session.getActiveToolNames(), original);
   await setMode("Read-write", "Disabled");
-  await session.reload();
+  await reloadReady(session, directory);
   assert.ok(!session.getActiveToolNames().includes(name));
   await run();
   assert.ok(!available.includes(name));
@@ -533,8 +625,8 @@ test("Pi runs user-triggered and periodic reviews and adds independent, repeatab
   assert.deepEqual(alerts.filter(([, level]) => level === "error"), []);
 });
 
-test("interactive initial injection lets chat continue and delivers memories once ready", { timeout: 10000 }, async (t) => {
-  const { session, note, faux, directory, sessionManager, errors } = await fixture(t, { mode: "tui" });
+for (const mode of ["tui", "rpc", "json", "print"]) test(`${mode} initial injection lets chat continue and delivers memories once ready`, { timeout: 10000 }, async (t) => {
+  const { session, note, faux, directory, sessionManager, errors } = await fixture(t, { mode });
   await new SettingsFile(directory).update({ initialMessages: 2, periodicTurns: 100 });
   const selection = Promise.withResolvers();
   const selected = fauxAssistantMessage(fauxToolCall("psm_select_memories", { ids: [note.id] }));
@@ -891,6 +983,7 @@ test("interactive Memory panel separates scoped counts and refreshes after write
     fauxAssistantMessage("Updated stored fixtures"),
   ]);
   await session.prompt("Update the stored fixtures");
+  await waitFor(() => counts().includes("Global: 0 mem"), "counts after removal");
   assert.match(counts(), /Project: 0 mem · 1 skills · 1 pins  │  Global: 0 mem · 0 skills · 1 pins/);
 
   const project = (await readFile(join(cwd, ".pi", "smart-mem-id"), "utf8")).trim();
@@ -1049,7 +1142,7 @@ test("interactive Memory panel reports foreground tools and reviews without repl
 
 test("reloading Pi cancels background linking and replaces its old panel",  { timeout: 10_000 }, async (t) => {
   let rendered;
-  const { session, faux, store, errors } = await fixture(t, { empty: true, fauxModels: shortLinkContext, mode: "tui", setWidget: (key, build) => {
+  const { session, faux, store, directory, errors } = await fixture(t, { empty: true, fauxModels: shortLinkContext, mode: "tui", setWidget: (key, build) => {
     if (key !== "smart-mem") return;
     rendered = build?.({ requestRender() {} }, { fg: (_color, text) => text });
   } });
@@ -1071,7 +1164,7 @@ test("reloading Pi cancels background linking and replaces its old panel",  { ti
   const { signal, pending } = await judging.promise;
   assert.ok(rendered.render(100).some((line) => line.includes("Linking global memories")));
   const previous = rendered;
-  await session.reload();
+  await reloadReady(session, directory);
   assert.equal(signal.aborted, true);
   assert.notEqual(rendered, previous);
   assert.equal(rendered.render(100)[0], "🧠 ━━━━  Active");
@@ -1147,7 +1240,7 @@ test("incremental consolidation tracks checked text, retains older candidates, a
     return inputs;
   };
   await run("", [old.id]);
-  await session.reload();
+  await reloadReady(session, directory);
   await run("", []);
   await run("global", [global.id]);
   const fresh = await project.add({ scope: "project", kind: "note", text: "New related project note" }, vector);
@@ -1289,7 +1382,7 @@ test("Debug logging is opt-in and records untruncated consolidation input, repli
   const body = "Private consolidation note " + "x".repeat(9000) + " end of note";
   await store.add({ scope: "global", kind: "preference", text: body }, { model, values: [1, ...Array(dimensions - 1).fill(0)] });
   const readLog = async () => {
-    await session.reload();
+    await reloadReady(session, directory);
     return (await readFile(join(directory, "smart-mem.log"), "utf8")).trim().split("\n").map(JSON.parse);
   };
   const unchanged = fauxAssistantMessage(fauxToolCall("psm_consolidate_note", { ids: [] }));
@@ -1356,7 +1449,7 @@ test("manual linking, reclassification, and both cleanup passes trace decisions 
     const afterCleanup = faux.state.callCount;
     await session.prompt("/psm-cleanup-conflicts memory-only");
     assert.equal(faux.state.callCount, afterCleanup);
-    await session.reload();
+    await reloadReady(session, directory);
     return (await readFile(join(directory, "smart-mem.log"), "utf8")).trim().split("\n").map(JSON.parse);
   };
   const off = await run(false);
@@ -1788,7 +1881,7 @@ test("interactive compaction refresh queues behind review without blocking chat"
   }
 });
 
-test("non-interactive compaction waits for refresh but not for its pre-compaction review", { timeout: 10000 }, async (t) => {
+test("non-interactive compaction queues refresh behind review without waiting for either", { timeout: 10000 }, async (t) => {
   const { session, note, faux, directory, errors, alerts, sessionManager } = await fixture(t);
   await new SettingsFile(directory).update({ initialMessages: 100, periodicTurns: 100 });
   faux.setResponses(Array.from({ length: 6 }, (_, i) => fauxAssistantMessage(`Assistant text ${i}`)));
@@ -1816,11 +1909,13 @@ test("non-interactive compaction waits for refresh but not for its pre-compactio
     },
   ]);
   await session.compact();
-  assert.deepEqual(stages, ["flush", "summary", "refresh"]);
-  assert.equal(injections(sessionManager).length, 2);
+  assert.deepEqual(stages, ["flush", "summary"]);
+  assert.equal(injections(sessionManager).length, 1);
   assert.deepEqual(rows(sessionManager), []);
   held.resolve(fauxAssistantMessage("Nothing durable for memory"));
   await waitForReviews(sessionManager, 1);
+  await waitFor(() => injections(sessionManager).length === 2, "queued compaction refresh");
+  assert.deepEqual(stages, ["flush", "summary", "refresh"]);
   assert.deepEqual(rows(sessionManager).map(({ trigger, status }) => [trigger, status]), [["flush", "Skipped"]]);
   assert.deepEqual(errors, []);
   assert.deepEqual(alerts.filter(([, level]) => level === "error"), []);
@@ -1856,6 +1951,7 @@ test("recall explains weight and initial injection can follow stored links for m
     },
   ]);
   await session.prompt("Apply the relevant testing guidance for fixture isolation");
+  await waitFor(() => injections(sessionManager).length === 1, "linked memory injection");
   for (const guidance of [foreground, selection]) {
     assert.match(guidance, /Positive memory weight is evidence of a recurring issue or situation/);
     assert.match(guidance, /Zero means no reinforcement was recorded/);
@@ -1888,10 +1984,12 @@ test("failed initial selection retries; prose without a selection counts as zero
   ]);
   const failures = () => alerts.filter(([, level]) => level === "error");
   await session.prompt("First turn");
+  await waitFor(() => failures().length === 1, "initial selection failure");
   assert.equal(marker().length, 0);
   assert.equal(failures().length, 1);
   assert.match(failures()[0][0], /psm_memory_search.*query/s);
   await session.prompt("Second turn");
+  await waitFor(() => marker().length === 1, "initial selection marker");
   assert.equal(marker().length, 1);
   assert.equal(failures().length, 1);
   await session.prompt("Third turn");

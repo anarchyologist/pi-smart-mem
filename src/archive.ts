@@ -50,15 +50,15 @@ export class Archive {
     });
   }
 
-  async pins() {
-    return (await this.listPins()).map(({ text }) => text);
+  async pins(signal?: AbortSignal) {
+    return (await this.listPins(signal)).map(({ text }) => text);
   }
 
-  async listPins(): Promise<Pin[]> {
+  async listPins(signal?: AbortSignal): Promise<Pin[]> {
     return withDatabase(this.#path, false, async (db) => {
       const [rows] = await db.query<[PinRow[]]>(`SELECT id, text, project, created FROM smart_pin WHERE ${inScope} ORDER BY created`, { project: this.#project });
       return rows.map(({ id, text, project }) => ({ id, text, scope: project === undefined ? "global" : "project" }));
-    });
+    }, signal);
   }
 
   async removePin({ id, scope }: Pin): Promise<boolean> {
@@ -120,7 +120,7 @@ export class Archive {
     });
   }
 
-  async index(path: string, entries: FileEntry[]) {
+  async index(path: string, entries: FileEntry[], signal?: AbortSignal) {
     const header = entries.find((entry) => entry.type === "session");
     if (!header) throw new Error(`Not a Pi transcript: ${path}`);
     const source = hash(path);
@@ -129,7 +129,7 @@ export class Archive {
       await db.query(`BEGIN TRANSACTION;
         FOR $row IN $parts { LET $id = $row.key; UPSERT $id CONTENT $row; };
         COMMIT TRANSACTION;`, { parts });
-    });
+    }, signal);
     return parts.length;
   }
 
