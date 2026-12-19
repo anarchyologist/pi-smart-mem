@@ -259,6 +259,7 @@ test("a held database lock does not block startup, chat, or panel refresh callba
   ]);
   await withFileLock(lock, async () => {
     await session.reload();
+    assert.equal(panel.render(180)[0], "🧠 ····  Initializing");
     await session.prompt("/psm-migrate-hermes");
     assert.match(panel.render(180).join("\n"), /Wait for Smart Mem initialization to finish, then run \/psm-migrate-hermes again/);
     await session.prompt("Remember this: earlyfixture");
@@ -267,6 +268,7 @@ test("a held database lock does not block startup, chat, or panel refresh callba
     await session.reload();
   });
   await waitForStartup(directory, 2);
+  assert.equal(panel.render(180)[0], "🧠 ━━━━  Active");
   await withFileLock(lock, async () => {
     await session.extensionRunner.emit({ type: "tool_execution_end", toolName: "psm_memory_remove", toolCallId: "fixture", isError: false, result: { details: { saved: true } } });
     await session.prompt("lockedchatfixture");
@@ -305,7 +307,7 @@ test("startup displays and logs database upgrades, and blocks unsupported schema
   await query("UPDATE smart_schema:current SET version = 5;");
   await session.reload();
   await waitFor(() => render().includes("schema 5 is newer"), "startup error");
-  assert.match(render(), /^🧠 ····  Not set up/);
+  assert.match(render(), /^🧠 ····  Initialization failed/);
   assert.match(render(), /schema 5 is newer than supported schema 4/);
   assert.ok((await log()).some(({ event, error }) => event === "schema.open_failed" && error.includes("schema 5")));
   await session.prompt("/psm-consolidate global");
@@ -517,17 +519,19 @@ for (const command of ["psm-setup", "psm-settings", "psm-migrate-hermes"]) {
     const completed = Promise.withResolvers();
     const downloading = Promise.withResolvers();
     let customCalls = 0;
+    let panel;
     const { session, directory, dialogs, faux, store, errors } = await fixture(t, { setup: true, mode: "tui", confirm: true,
       custom: async () => menuChoices[customCalls++],
       setWidget: (_key, build) => {
         if (!build) return;
-        const panel = build({ requestRender() {
+        panel = build({ requestRender() {
           const visible = panel.render(180).join("\n");
           if (visible.includes("Downloading fixture model")) downloading.resolve();
           if (visible.includes(importing ? "Imported 1 memories" : "Smart Mem ready:")) completed.resolve();
         } }, { fg: (_color, text) => text });
       },
     });
+    assert.match(panel.render(180)[0], /^🧠 ····  Not set up/);
     if (importing) {
       const source = join(directory, "..", "pi-hermes-memory");
       await mkdir(source);

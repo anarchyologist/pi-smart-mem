@@ -268,7 +268,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
       }
       signal.throwIfAborted();
       activePreset = next;
-      panel.setActive(true);
+      panel.setStatus("Active");
       await refreshCounts(ctx);
       if (!signal.aborted) notify(ctx, `Smart Mem ready: ${next.model} on ${embeddingDeviceLabel(device)}`);
     }, signal);
@@ -439,10 +439,11 @@ export default function smartMemory(pi: ExtensionAPI): void {
     activeContext = ctx;
     activePreset = undefined;
     lockProblem = undefined;
-    if (hasPanel(ctx)) panel.mount(ctx.ui, false);
+    if (hasPanel(ctx)) panel.mount(ctx.ui);
     try { await checkFileLockBackend(); }
     catch (error) {
       lockProblem = error instanceof Error ? error.message : String(error);
+      panel.setStatus("Initialization failed");
       if (main && ctx.hasUI) present(ctx, lockProblem, "warning");
       return;
     }
@@ -451,6 +452,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     void initialize(ctx).catch((error) => {
       if (jobs.signal.aborted) return;
       startupError = error;
+      panel.setStatus("Initialization failed");
       reportError(ctx, error);
     });
   });
@@ -460,7 +462,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     if (model) await bindProject(ctx, jobs.signal);
     startupError = undefined;
     activePreset = model;
-    panel.setActive(!!model);
+    panel.setStatus(model ? "Active" : "Not set up");
     if (model) {
       await refreshPins(ctx);
       await refreshCounts(ctx, jobs.signal);

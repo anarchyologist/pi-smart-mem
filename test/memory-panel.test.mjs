@@ -9,7 +9,8 @@ function fixture(t) {
   let renders = 0;
   panel.mount({ setWidget(_key, build) {
     widget = build?.({ requestRender: () => { renders++; } }, { fg: (_color, value) => value });
-  } }, true);
+  } });
+  panel.setStatus("Active");
   t.after(() => panel.dispose());
   return { panel, render: () => widget.render(100).join("\n"), renders: () => renders };
 }

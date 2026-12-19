@@ -13,6 +13,7 @@ export type Activity = {
   finish(summary: string, level?: Level, detail?: string, timeoutMs?: number): void;
   clear(): void;
 };
+type Status = "Initializing" | "Not set up" | "Initialization failed" | "Active";
 type Notice = { summary: string; level: Level; detail?: string };
 const tally = ({ memories, skills, pins }: Inventory) => `${memories} mem · ${skills} skills · ${pins} pins`;
 const clean = (text: string) => text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, " ");
@@ -20,7 +21,7 @@ const clean = (text: string) => text.replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "
 export class MemoryPanel {
   #ui?: ExtensionUIContext;
   #tui?: TUI;
-  #active = false;
+  #status: Status = "Initializing";
   #counts?: ScopedInventory;
   #expanded = false;
   #running = new Map<symbol, { title: string; detail?: string }>();
@@ -30,9 +31,8 @@ export class MemoryPanel {
   #animation?: ReturnType<typeof setInterval>;
   #frame = 0;
 
-  mount(ui: ExtensionUIContext, active: boolean) {
+  mount(ui: ExtensionUIContext) {
     this.#ui = ui;
-    this.#active = active;
     ui.setWidget(key, (tui, theme) => {
       this.#tui = tui;
       return { render: (width) => this.#render(width, theme), invalidate: () => {} };
@@ -47,8 +47,8 @@ export class MemoryPanel {
     this.#tui?.requestRender();
   }
 
-  setActive(active: boolean) {
-    this.#active = active;
+  setStatus(status: Status) {
+    this.#status = status;
     this.#tui?.requestRender();
   }
 
@@ -133,12 +133,13 @@ export class MemoryPanel {
 
   #render(width: number, theme: Theme): string[] {
     const [current, ...additional] = this.#running.values();
-    const status = current ? (current.detail ?? current.title) : this.#active ? "Active" : "Not set up";
-    const bar = current ? barFrames[this.#frame] : this.#active ? "━━━━" : "····";
+    const active = this.#status === "Active";
+    const status = current?.detail ?? current?.title ?? this.#status;
+    const bar = current ? barFrames[this.#frame] : active ? "━━━━" : "····";
     const hint = this.#latest?.detail ? ` · Alt+U ${this.#expanded ? "hide" : "details"}` : "";
     const line = (text: string) => truncateToWidth(clean(text).replaceAll("\n", " "), width);
-    const rows = [theme.fg(current || this.#active ? "accent" : "warning", line(`🧠 ${bar}  ${status}${hint}`))];
-    if (this.#active && this.#counts) {
+    const rows = [theme.fg(current || active ? "accent" : "warning", line(`🧠 ${bar}  ${status}${hint}`))];
+    if (active && this.#counts) {
       const { project, global } = this.#counts;
       const left = `Project: ${project ? tally(project) : "—"}`;
       const right = `Global: ${tally(global)}`;
