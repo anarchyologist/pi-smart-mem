@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { DatabaseTarget } from "./database.ts";
 import { commands } from "./commands.ts";
 import type { Progress } from "./embeddings.ts";
 import type { HermesSource } from "./hermes-source.ts";
@@ -7,7 +8,7 @@ import { resolveProject } from "./project.ts";
 
 export async function migrateHermes(options: {
   source: HermesSource;
-  dbPath: string;
+  dbPath: DatabaseTarget;
   force: boolean;
   embed: (text: string) => Promise<Embedding>;
   progress: Progress;

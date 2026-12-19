@@ -162,6 +162,7 @@ export async function chooseEmbeddingModel(ctx: ExtensionContext, current: Model
 }
 
 export type SettingsActions = {
+  sharedDatabase: () => Promise<void>;
   setup: () => Promise<boolean>; device: (device: Device) => Promise<void>;
   backfill: () => Promise<void>; prune: () => Promise<void>;
   databaseAccess: () => DatabaseAccessMode; setDatabaseAccess: (mode: DatabaseAccessMode) => void;
@@ -176,6 +177,7 @@ async function settingsMenu(ctx: ExtensionContext, settings: Settings, modelName
     ["Trigger phrases", "Edit"], ["Thresholds", "Edit"], ["Automatic linking", settings.autoLink ? "On" : "Off"],
     ["Model prompts", "Edit"], ["Transcript index", "Manage"], ["Debug logging", settings.debugLogging ? "ON" : "OFF"],
     ["Database access (this session)", databaseAccess], ["Pins", "Manage"],
+    ["Shared database", "Configure"],
   ];
   if (ctx.mode !== "tui") {
     const options = labels.map(([label, value]) => `${label}: ${value}`);
@@ -320,6 +322,9 @@ export async function openSettings(ctx: ExtensionContext, file: SettingsFile, re
         if (action === "Prune index") await actions.prune();
         break;
       }
+      case 13:
+        await actions.sharedDatabase();
+        break;
       case 12: {
         const group = await ctx.ui.select("Pins", ["Project", "Global"]);
         if (group !== "Project" && group !== "Global") break;

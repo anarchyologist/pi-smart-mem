@@ -5,7 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { RecordId } from "surrealdb";
-import { withDatabase } from "./database.ts";
+import { withDatabase, type DatabaseTarget } from "./database.ts";
 
 const exec = promisify(execFile);
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -78,7 +78,7 @@ async function createMarker(path: string, id: string): Promise<void> {
   } finally { await rm(temp, { force: true }); }
 }
 
-export async function resolveProject(cwd: string, dbPath: string, signal?: AbortSignal): Promise<string> {
+export async function resolveProject(cwd: string, dbPath: DatabaseTarget, signal?: AbortSignal): Promise<string> {
   const { root, origin } = await locate(cwd);
   const markerPath = join(root, ".pi", "smart-mem-id");
   const remote = origin ? new RecordId("smart_project_remote", originKey(origin, root)) : undefined;

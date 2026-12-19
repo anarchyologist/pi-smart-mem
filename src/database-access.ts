@@ -1,5 +1,5 @@
 import type { Uuid } from "surrealdb";
-import { databaseName, databaseNamespace, withDatabase } from "./database.ts";
+import { databaseName, databaseNamespace, withDatabase, type DatabaseTarget } from "./database.ts";
 
 export const databaseAccessModes = ["Disabled", "Read-only", "Read-write"] as const;
 export type DatabaseAccessMode = (typeof databaseAccessModes)[number];
@@ -33,13 +33,17 @@ export const databaseAccessSchema = `
 
 export const databaseQueryDescription = `Run raw SurrealQL against Smart Mem across projects and global scope. Existing data tables: ${dataTables.join(", ")}; read-only lookup tables: ${readOnlyTables.join(", ")}. The memory.project field is a project ID or NONE for global. No schema changes. In Read-write mode, mutations run directly and do not invoke Smart Mem's embedding, memory metadata, or link maintenance. Prefer dedicated memory tools when they can do the job. Use an explicit transaction for related writes.`;
 
-export async function queryDatabase(path: string, mode: EnabledMode, query: string, signal?: AbortSignal) {
+export async function queryDatabase(path: DatabaseTarget, mode: EnabledMode, query: string, signal?: AbortSignal) {
   return withDatabase(path, false, async (db) => {
     const [credential] = await db.query<[Uuid | undefined]>(`SELECT VALUE credential FROM ONLY ${identities[mode]}`);
     if (!credential) throw new Error("Smart Mem database access is not initialized");
     signal?.throwIfAborted();
     const restricted = await db.newSession();
-    await restricted.signin({ namespace: databaseNamespace, database: databaseName, access, variables: { credential } });
-    return restricted.query(query).json().signal(signal).collect();
+    try {
+      await restricted.signin({ namespace: databaseNamespace, database: databaseName, access, variables: { credential } });
+      return await restricted.query(query).json().signal(signal).collect();
+    } finally {
+      if (typeof path !== "string") await restricted.closeSession();
+    }
   }, signal, { capabilities: { guest_access: false, scripting: false, network_targets: false, live_query_notifications: false, experimental: false } });
 }

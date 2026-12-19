@@ -58,7 +58,7 @@ Pick up where you left off in [Pi](https://pi.dev/) without explaining everythin
    pi install npm:pi-smart-mem
    ```
 
-2. Start Pi (or run `/reload` if it's already open), then run `/psm-setup`.
+2. Start Pi (or run `/reload` if it's already open), then run `/psm-setup`. To use a [shared database](#shared-database) instead of local storage, connect it before setup.
 
 3. Choose a CPU embedding model and confirm the download. The default MiniLM model is about 23 MB.
 
@@ -209,7 +209,7 @@ For a maintenance task the built-in commands don't cover, give Pi direct access 
 > **Working with memories**
 >
 > - **Edit or forget a memory directly.** Ask Pi to correct or remove a saved memory without running a maintenance pass.
-> - **Search is local; model calls count toward usage.** Search and embedding generation run on your machine. Background reviews, automatic recall selection, and maintenance can make extra model calls that count toward your provider usage.
+> - **Model calls count toward usage.** Embeddings run locally. Searches run on the database you chose. Background reviews, automatic recall selection, and maintenance can make extra model calls that count toward your provider usage.
 > - **Results depend on the model.** Reviews, classification, linking, consolidation, and conflict cleanup use model judgment. A model can miss an overlap or conflict, or make the wrong call. You can ask Pi to correct the result.
 >
 > <br>
@@ -230,6 +230,45 @@ Search covers indexed conversations across projects by default and leaves out th
 
 Smart Mem indexes new conversations during normal use. To include older Pi chats, open `/psm-settings` → **Transcript index** → **Backfill Pi sessions**. You can also clear the search index from that menu without deleting the original transcripts.
 
+## Shared database
+
+By default Smart Mem uses an embedded database. To share memories across machines, point each installation at the same SurrealDB server. Smart Mem uses one database at a time and doesn't sync the two. The original Pi session files stay local, but **indexed messages and their file paths go to the server**. Session search, backfill and pruning use only this installation’s index. That filter isn't an access control: server administrators and direct database queries can see all installations’ data.
+
+1. Run SurrealDB with persistent storage on a trusted network. Use `wss://` or a private encrypted network for `ws://`. On the server, deny guest access, scripting and outbound network access (`--deny-guests --deny-scripting --deny-net`). Smart Mem cannot set server capabilities from the client. Keep these restrictions in place when using direct database access.
+2. As the administrator, create a dedicated namespace and user:
+
+   ```sql
+   DEFINE NAMESPACE smart_mem;
+   USE NS smart_mem;
+   DEFINE USER psm ON NAMESPACE PASSWORD '<client password>' ROLES OWNER;
+   ```
+
+3. In `/psm-settings` → **Shared database**, enter the WebSocket URL, namespace username and password. If you want to transfer existing data, follow the instructions below **before reloading**. Run `/reload`, then `/psm-setup` on one machine to initialize or verify the `memory` database. On each other machine, select the same model in `/psm-setup` to download or verify it locally.
+
+Close other clients before upgrades, model changes or a forced Hermes import. These affect every installation. Failed operations, including transaction conflicts, aren't replayed. The SDK reconnects automatically; if initialization failed, run `/reload` once the server is available. To switch back, choose **Use the local database** and reload.
+
+### Transfer an existing store
+
+Close Pi and back up the source. With the SurrealDB CLI (tested with 4.0.1), export one store and import into an **empty** target before connecting Smart Mem. Keep the files private. The second export copies the transcript table and index definitions without the conversations. Leaving out the schema version and access records lets Smart Mem recreate the restricted database logins on first open instead of importing redacted access definitions.
+
+```sh
+set -e
+umask 077
+local_db="surrealkv://$HOME/.pi/agent/pi-smart-mem/db"
+surreal export --endpoint "$local_db" --namespace smart_mem --database memory \
+  --accesses=false --tables-exclude smart_schema,smart_db_access,smart_transcript store.surql
+surreal export --endpoint "$local_db" --namespace smart_mem --database memory \
+  --only --tables smart_transcript --records=false transcript.surql
+
+# Set SURREAL_USER and SURREAL_PASS for the namespace user before importing.
+for file in store.surql transcript.surql; do
+  surreal import --endpoint https://your-server --auth-level namespace \
+    --namespace smart_mem --database memory "$file"
+done
+```
+
+Open Smart Mem on one machine first, verify your memories and direct database access, then connect the others. Backfill past sessions separately on each installation if needed.
+
 ## Storage and logs
 
 Smart Mem keeps its files in `~/.pi/agent/pi-smart-mem/` by default. If you set `PI_CODING_AGENT_DIR`, look for `pi-smart-mem/` inside that directory instead.
@@ -239,6 +278,7 @@ Smart Mem keeps its files in `~/.pi/agent/pi-smart-mem/` by default. If you set 
 | `db/` | Embedded SurrealDB database: memories, graph links, pins, skills, and the searchable transcript index. Original Pi transcripts stay in Pi's `sessions/` directory. |
 | `models/` | Downloaded embedding models used for local inference. |
 | `settings.json` | Smart Mem settings, including your prompt overrides. |
+| `shared-database.json` | Installation ID and, when enabled, the server URL and plaintext login. Keep this file private and don't copy it between machines. |
 | `smart-mem.log` | Activity, review outcomes, and errors. |
 
 If you're tuning a prompt, turn on `/psm-settings` → **Debug logging** and run the relevant maintenance command again. For manual linking, consolidation, reclassification, and conflict cleanup, the log shows what the model evaluated and how it responded. Read it yourself or ask Pi to assess whether the decisions match what you intended. Debug logs can contain memory text and standing instructions, so review them before sharing.

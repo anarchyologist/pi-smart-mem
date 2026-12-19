@@ -2,7 +2,7 @@ import { mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { NodeEngine } from "@surrealdb/node";
-import { Surreal, type ConnectionState } from "surrealdb";
+import { ConnectionUnavailableError, Surreal, type ConnectionState, type SurrealQueryable } from "surrealdb";
 import { withFileLock } from "./file-lock.ts";
 
 export const DEFAULT_DATABASE_PATH = join(homedir(), ".pi", "agent", "pi-smart-mem", "db");
@@ -23,13 +23,41 @@ function embeddedClient(directory: string, options?: EngineOptions): Surreal {
   } });
 }
 
+export type DatabaseTarget = string | { db: Surreal; installationId: string };
+
+type WriteBatch = (sql: string, bindings: Record<string, unknown>) => Promise<unknown>;
+
+// Embedded reads are already under the file lock; only the final batch needs
+// a transaction. On a server the reads and the batch must share a transaction.
+export function withMutation<T>(path: DatabaseTarget, action: (db: SurrealQueryable, write: WriteBatch) => Promise<T>, signal?: AbortSignal): Promise<T> {
+  return withDatabase(path, false, async (db) => {
+    if (typeof path === "string") {
+      return action(db, (sql, bindings) => db.query(`BEGIN TRANSACTION; ${sql} COMMIT TRANSACTION;`, bindings).collect());
+    }
+    const tx = await db.beginTransaction();
+    try {
+      const result = await action(tx, (sql, bindings) => tx.query(sql, bindings).collect());
+      await tx.commit();
+      return result;
+    } catch (error) {
+      await tx.cancel().catch(() => {});
+      throw error;
+    }
+  }, signal);
+}
+
 export async function withDatabase<T>(
-  path: string,
+  path: DatabaseTarget,
   initialize: boolean,
   action: (db: Surreal) => Promise<T>,
   signal?: AbortSignal,
   options?: EngineOptions,
 ): Promise<T> {
+  if (typeof path !== "string") {
+    signal?.throwIfAborted();
+    if (!path.db.isConnected) throw new ConnectionUnavailableError();
+    return action(path.db);
+  }
   const directory = resolve(path);
   if (initialize) await mkdir(dirname(directory), { recursive: true, mode: 0o700 });
   return withFileLock(`${directory}.lock`, async () => {

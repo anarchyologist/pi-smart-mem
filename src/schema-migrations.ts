@@ -22,8 +22,8 @@ export const freshSchema = `${migrations.join("\n")}\n${setVersion(migrations.le
 
 export type SchemaMigrationObserver = (stage: "start" | "applied", from: number, to: number) => void;
 
-// The caller must hold the database lock across this read and all writes.
-export async function migrateSchema(db: Surreal, observe?: SchemaMigrationObserver, signal?: AbortSignal): Promise<void> {
+// Embedded callers hold the file lock; remote callers check the version inside each write.
+export async function migrateSchema(db: Surreal, observe?: SchemaMigrationObserver, signal?: AbortSignal, shared = false): Promise<void> {
   let stored: { version: number } | undefined;
   try { [stored] = await db.query<[typeof stored]>(`SELECT version FROM ONLY ${schemaRecord}`); }
   catch (error) {
@@ -39,7 +39,12 @@ export async function migrateSchema(db: Surreal, observe?: SchemaMigrationObserv
     const to = from + 1;
     observe?.("start", from, to);
     try {
-      await db.query(`BEGIN TRANSACTION;\n${migrations[from]}\n${setVersion(to)}\nCOMMIT TRANSACTION;`);
+      const guard = shared ? `
+        DEFINE TABLE IF NOT EXISTS ${schemaTable} SCHEMAFULL;
+        IF ((SELECT VALUE version FROM ONLY ${schemaRecord}) ?? 0) != ${from} {
+          THROW 'Another client upgraded the shared database. Run /reload.';
+        };` : "";
+      await db.query(`BEGIN TRANSACTION;${guard}\n${migrations[from]}\n${setVersion(to)}\nCOMMIT TRANSACTION;`);
     } catch (error) {
       throw new Error(`Smart Mem database migration ${from} → ${to} failed: ${String(error)}`, { cause: error });
     }

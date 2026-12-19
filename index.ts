@@ -12,6 +12,8 @@ import { linkMemories, type LinkOptions } from "./src/linking.ts";
 import { reclassifyMemories, type BatchOptions } from "./src/maintenance-batch.ts";
 import { cleanupConflicts, cleanupMode, conflictGuidance } from "./src/conflict-cleanup.ts";
 import { Diagnostics } from "./src/diagnostics.ts";
+import type { DatabaseTarget } from "./src/database.ts";
+import { configureDatabase, openDatabase } from "./src/shared-database.ts";
 import { databaseQueryDescription, queryDatabase, type DatabaseAccessMode } from "./src/database-access.ts";
 import { commands } from "./src/commands.ts";
 import { checkFileLockBackend } from "./src/file-lock.ts";
@@ -62,7 +64,7 @@ const skipSummary = (count: number) => count ? ` · Skipped ${count} ${count ===
 
 export default function smartMemory(pi: ExtensionAPI): void {
   const directory = join(getAgentDir(), "pi-smart-mem");
-  const dbPath = join(directory, "db");
+  let dbPath: DatabaseTarget;
   const main = process.env.PI_SUBAGENT_CHILD !== "1";
   let activePreset: ModelPreset | undefined;
   const initializing = new Error("Smart Mem database is still initializing");
@@ -70,8 +72,8 @@ export default function smartMemory(pi: ExtensionAPI): void {
   let pins: string[] = [];
   let lockProblem: string | undefined;
   let project: string | undefined;
-  let store = new MemoryStore(project, dbPath);
-  let archive = new Archive(dbPath, project);
+  let store: MemoryStore;
+  let archive: Archive;
   let activeContext: ExtensionContext | undefined;
   let databaseAccess: DatabaseAccessMode = "Disabled";
   let debugDatabaseQueries = false;
@@ -173,11 +175,13 @@ export default function smartMemory(pi: ExtensionAPI): void {
     return match;
   }
   async function readActivePreset(upgrade?: Parameters<MemoryStore["embeddingSpace"]>[0]) {
-    const space = await stat(dbPath).then((info) => info.isDirectory(), isMissing) ? await store.embeddingSpace(upgrade) : undefined;
+    const exists = typeof dbPath !== "string" || await stat(dbPath).then((info) => info.isDirectory(), isMissing);
+    const space = exists ? await store.embeddingSpace(upgrade) : undefined;
     return space && preset(space.model);
   }
 
   async function openActivePreset(ctx: ExtensionContext, signal?: AbortSignal, source: "command" | "startup" = "command") {
+    if (!dbPath) throw startupError ?? new Error(lockProblem ?? initializing.message);
     let activity: Activity | undefined;
     let applied: number | undefined;
     let pending: { from: number; to: number } | undefined;
@@ -243,7 +247,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     const rebuild = !!current && current.model !== next.model;
     const confirm = rebuild
       ? "Existing embeddings will be regenerated. Coordinate other Pi sessions before continuing. The old model stays active if the rebuild fails."
-      : `Download ${next.model} (${next.size}) if needed and initialize local storage?`;
+      : `Download ${next.model} (${next.size}) if needed and initialize ${typeof dbPath === "string" ? "local storage" : "the shared database"}?`;
     if (!await ctx.ui.confirm(rebuild ? "Rebuild the memory index?" : current ? "Verify Smart Mem model?" : "Initialize Smart Mem?", confirm)) return;
     const title = rebuild ? "Rebuilding Smart Mem index" : "Setting up Smart Mem";
     const run = (report: Progress, signal: AbortSignal) => embeddings.run(async (worker) => {
@@ -458,6 +462,8 @@ export default function smartMemory(pi: ExtensionAPI): void {
   });
 
   async function initialize(ctx: ExtensionContext) {
+    dbPath = await openDatabase(directory, jobs.signal);
+    store = new MemoryStore(undefined, dbPath);
     const model = await openActivePreset(ctx, jobs.signal, "startup");
     if (model) await bindProject(ctx, jobs.signal);
     startupError = undefined;
@@ -512,6 +518,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     } catch (error) { reportError(ctx, error); }
     finally {
       embeddings.close();
+      if (dbPath && typeof dbPath !== "string") await dbPath.db.close();
       if (!lockProblem) await log.write("session.shutdown", { reason: event.reason });
     }
   });
@@ -669,6 +676,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
       await ctx.waitForIdle();
       try {
         await openSettings(ctx, file, [...reviewTools.map(({ name }) => name), toolNames.reinforceMemory], {
+          sharedDatabase: () => configureDatabase(ctx, directory),
           model: () => activePreset, databaseAccess: () => databaseAccess, setDatabaseAccess,
           setup: () => setup(ctx), device: (device) => setDevice(ctx, device),
           listPins: () => getArchive().listPins(),
@@ -715,6 +723,8 @@ export default function smartMemory(pi: ExtensionAPI): void {
         if (needsSetup && background) await ctx.waitForIdle();
         const firstSetup = needsSetup ? await prepareSetup(ctx, await openActivePreset(ctx, signal), signal) : undefined;
         if (!firstSetup) getStore();
+        const warning = "Replacing Smart Mem database contents: existing memories, links, skills, pins, and transcript search index will be removed. Hermes files will not change.";
+        if (force && typeof dbPath !== "string" && !await ctx.ui.confirm("Replace the shared database for all installations?", warning)) return;
         const title = "Migrating Hermes";
         return {
           kind: "migrate-hermes", title,
@@ -729,10 +739,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
                 await firstSetup.run((message) => report(`Setting up · ${message}`), signal);
                 signal.throwIfAborted();
               }
-              if (force) {
-                const warning = "Replacing Smart Mem database contents: existing memories, links, skills, pins, and transcript search index will be removed. Hermes files will not change.";
-                notify(ctx, warning, "warning", warning, noticeMs);
-              }
+              if (force) notify(ctx, warning, "warning", warning, noticeMs);
               const source = sourceForSetup ?? await readSource();
               const result = await migrateHermes({ source, dbPath, force, signal, embed: (text) => embed(text, false, signal), progress: (message) => {
                 if (background) void log.write("operation.progress", { title, message });

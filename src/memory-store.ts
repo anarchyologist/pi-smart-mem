@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { RecordId, type Surreal } from "surrealdb";
-import { DEFAULT_DATABASE_PATH, withDatabase } from "./database.ts";
+import { NotFoundError, RecordId, type Surreal, type SurrealQueryable } from "surrealdb";
+import { DEFAULT_DATABASE_PATH, withDatabase, withMutation, type DatabaseTarget } from "./database.ts";
 import { commands } from "./commands.ts";
 import { freshSchema, migrateSchema, type SchemaMigrationObserver } from "./schema-migrations.ts";
 
@@ -31,7 +31,7 @@ const globalScope = "project = NONE";
 const visible = `(${currentProject} OR ${globalScope})`;
 const selectSpace = "SELECT model, dimensions FROM ONLY mem_config:embedding";
 const fields = ["embedding", "embedding_alt"] as const;
-async function activeField(db: Surreal) {
+async function activeField(db: SurrealQueryable) {
   const [slot] = await db.query<[0 | 1]>("SELECT VALUE slot FROM ONLY mem_config:embedding");
   return fields[slot];
 }
@@ -48,7 +48,7 @@ function positiveInt(value: number, name: string): void {
   }
 }
 
-async function assertEmbedding(db: Surreal, embedding: Embedding): Promise<void> {
+async function assertEmbedding(db: SurrealQueryable, embedding: Embedding): Promise<void> {
   const [space] = await db.query<[EmbeddingSpace | undefined]>(selectSpace);
   if (!space) throw new Error("Smart Mem database is not initialized");
   validateEmbedding(space, embedding);
@@ -66,18 +66,18 @@ function validateEmbedding(space: EmbeddingSpace, embedding: Embedding): void {
 const inventoryTables = ["memory", "smart_skill", "smart_pin"];
 const dataTables = ["memory_link", "memory_incident", ...inventoryTables, "smart_transcript"];
 
-async function hasStoredData(db: Surreal): Promise<boolean> {
+async function hasStoredData(db: SurrealQueryable): Promise<boolean> {
   const [found] = await db.query<[boolean]>(`RETURN ${dataTables.map((table) => `(SELECT VALUE id FROM ${table} LIMIT 1) != []`).join(" OR ")}`);
   return found;
 }
 
 export class MemoryStore {
   readonly #project?: string;
-  readonly #path: string;
+  readonly #path: DatabaseTarget;
 
   get project(): string | undefined { return this.#project; }
 
-  constructor(project?: string, path = DEFAULT_DATABASE_PATH) {
+  constructor(project?: string, path: DatabaseTarget = DEFAULT_DATABASE_PATH) {
     this.#project = project;
     this.#path = path;
   }
@@ -91,7 +91,7 @@ export class MemoryStore {
         if (existing.model !== space.model || existing.dimensions !== space.dimensions) {
           throw new Error("Smart Mem is already initialized with a different embedding model or dimension");
         }
-        await migrateSchema(db, undefined, signal);
+        await migrateSchema(db, undefined, signal, typeof this.#path !== "string");
         return;
       }
       signal?.throwIfAborted();
@@ -128,8 +128,14 @@ export class MemoryStore {
 
   async embeddingSpace(upgrade?: { observe: SchemaMigrationObserver; signal?: AbortSignal }): Promise<EmbeddingSpace | undefined> {
     return this.#use(async (db) => {
-      const [space] = await db.query<[EmbeddingSpace | undefined]>(selectSpace);
-      if (space && upgrade) await migrateSchema(db, upgrade.observe, upgrade.signal);
+      const shared = typeof this.#path !== "string";
+      let space: EmbeddingSpace | undefined;
+      try { [space] = await db.query<[EmbeddingSpace | undefined]>(selectSpace); }
+      catch (error) {
+        if (shared && error instanceof NotFoundError && error.tableName === "mem_config") return undefined;
+        throw error;
+      }
+      if (space && upgrade) await migrateSchema(db, upgrade.observe, upgrade.signal, shared);
       return space;
     }, upgrade?.signal);
   }
@@ -154,7 +160,7 @@ export class MemoryStore {
   }
 
   async replaceImportedData(data: ImportData, force: boolean, signal?: AbortSignal): Promise<void> {
-    await this.#use(async (db) => {
+    await withMutation(this.#path, async (db, write) => {
       if (!force && await hasStoredData(db)) throw new Error(`Smart Mem already contains data. Run /${commands.migrateHermes} force to replace it.`);
       const [space] = await db.query<[EmbeddingSpace | undefined]>(selectSpace);
       if (!space) throw new Error("Smart Mem database is not initialized");
@@ -166,7 +172,7 @@ export class MemoryStore {
       signal?.throwIfAborted();
       await db.query("DEFINE TABLE IF NOT EXISTS smart_project SCHEMALESS");
       signal?.throwIfAborted();
-      await db.query(`BEGIN TRANSACTION;
+      await write(`
         ${dataTables.map((table) => `DELETE ${table};`).join("\n")}
         FOR $note IN $memories { CREATE memory CONTENT $note; };
         FOR $skill IN $skills { CREATE smart_skill CONTENT $skill; };
@@ -174,8 +180,7 @@ export class MemoryStore {
         FOR $pair IN $unmatched {
           LET $id = $pair.id;
           CREATE $id SET project = $pair.project, hermesName = $pair.name;
-        };
-        COMMIT TRANSACTION;`, {
+        };`, {
         memories, pins: data.pins, skills: data.skills,
         unmatched: data.unmatchedProjects.map(({ name, id }) => ({ id: new RecordId("smart_project", id), project: id, name })),
       });
@@ -227,7 +232,7 @@ export class MemoryStore {
 
   async reclassify(changes: readonly { note: Memory; kind: MemoryKind }[], signal?: AbortSignal): Promise<number> {
     if (!changes.length) return 0;
-    return this.#use(async (db) => {
+    return withMutation(this.#path, async (db, write) => {
       const updates = [];
       for (const { note, kind } of changes) {
         const current = await this.#read(db, note.id);
@@ -237,14 +242,14 @@ export class MemoryStore {
       }
       if (!updates.length) return 0;
       signal?.throwIfAborted();
-      await db.query("BEGIN TRANSACTION; FOR $change IN $updates { UPDATE $change.id SET kind = $change.kind; }; COMMIT TRANSACTION;", { updates });
+      await write("FOR $change IN $updates { UPDATE $change.id SET kind = $change.kind; };", { updates });
       return updates.length;
     });
   }
 
   async cleanGuidance(changes: readonly { note: Memory; replacement: { text: string; embedding: Embedding } | null }[], signal?: AbortSignal): Promise<number> {
     if (!changes.length) return 0;
-    return this.#use(async (db) => {
+    return withMutation(this.#path, async (db, write) => {
       const updates = [];
       const field = await activeField(db);
       for (const { note, replacement } of changes) {
@@ -255,28 +260,26 @@ export class MemoryStore {
       }
       if (!updates.length) return 0;
       signal?.throwIfAborted();
-      await db.query(`BEGIN TRANSACTION;
+      await write(`
         FOR $change IN $updates {
           LET $id = $change.id;
           IF $change.text = NONE { DELETE $id; }
           ELSE { UPDATE $id SET text = $change.text, consolidated = NONE, linkChecked = NONE, conflictChecked = NONE, ${field} = $change.embedding; };
-        };
-        COMMIT TRANSACTION;`, { updates });
+        };`, { updates });
       return updates.length;
     });
   }
 
   async reinforce(id: string, incident: string, signal?: AbortSignal): Promise<boolean> {
-    return this.#use(async (db) => {
+    return withMutation(this.#path, async (db, write) => {
       if (!await this.#read(db, id)) return false;
       const marker = new RecordId("memory_incident", incident);
       const [existing] = await db.query<[RecordId | undefined]>("SELECT VALUE id FROM ONLY $marker", { marker });
       if (existing) return false;
       signal?.throwIfAborted();
-      await db.query(`BEGIN TRANSACTION;
+      await write(`
         CREATE $marker;
-        UPDATE $id SET weight += 1;
-        COMMIT TRANSACTION;`, { marker, id: record(id) });
+        UPDATE $id SET weight += 1;`, { marker, id: record(id) });
       return true;
     });
   }
@@ -344,7 +347,7 @@ export class MemoryStore {
   // Commit edges and completed source checks together. Another Pi session can
   // edit or remove a note while the model is judging its snapshot.
   async saveLinks(notes: readonly Memory[], pairs: readonly LinkPair[], checked: readonly string[], signal?: AbortSignal): Promise<number> {
-    return this.#use(async (db) => {
+    return withMutation(this.#path, async (db, write) => {
       const ids = notes.map(({ id }) => record(id));
       const [rows] = await db.query<[StoredMemory[]]>(`SELECT ${projection} FROM $ids WHERE ${visible}`, this.#bind({ ids }));
       const current = new Map(rows.map((row) => [row.id.id, row]));
@@ -375,10 +378,9 @@ export class MemoryStore {
       }
       if (!edges.length && !checked.length) return 0;
       signal?.throwIfAborted();
-      await db.query(`BEGIN TRANSACTION;
+      await write(`
         FOR $edge IN $edges { LET $from = $edge.from; LET $to = $edge.to; RELATE $from->memory_link->$to; };
-        UPDATE $checked SET linkChecked = true;
-        COMMIT TRANSACTION;`, { edges, checked: checked.map(record) });
+        UPDATE $checked SET linkChecked = true;`, { edges, checked: checked.map(record) });
       return edges.length;
     }, signal);
   }
@@ -474,7 +476,7 @@ export class MemoryStore {
     if (new Set(expected.map(({ id }) => id)).size !== expected.length || removed.some(({ project }) => project !== survivor.project)) {
       throw new Error("Consolidation requires distinct memories in the same scope");
     }
-    return this.#use(async (db) => {
+    return withMutation(this.#path, async (db, write) => {
       await assertEmbedding(db, embedding);
       let weight = 0;
       for (const note of expected) {
@@ -494,7 +496,7 @@ export class MemoryStore {
         if (String(from) !== String(to)) redirected.set(JSON.stringify([String(from), String(to)]), { from, to });
       }
       signal?.throwIfAborted();
-      await db.query(`BEGIN TRANSACTION;
+      await write(`
         UPDATE $keep SET consolidated = IF $consolidated { true } ELSE IF text = $text { consolidated } ELSE { NONE },
           linkChecked = IF text = $text { linkChecked } ELSE { NONE },
           conflictChecked = IF text != $text { NONE } ELSE IF $conflictChecked { true } ELSE { conflictChecked },
@@ -506,8 +508,7 @@ export class MemoryStore {
           IF (SELECT VALUE id FROM memory_link WHERE in = $from AND out = $to LIMIT 1) = [] {
             RELATE $from->memory_link->$to;
           };
-        };
-        COMMIT TRANSACTION;`, { keep, discard, text, weight, consolidated: check === "consolidation",
+        };`, { keep, discard, text, weight, consolidated: check === "consolidation",
         conflictChecked: check === "conflict", embedding: embedding.values, edges: [...redirected.values()] });
       return true;
     });
@@ -521,7 +522,7 @@ export class MemoryStore {
     return withDatabase(this.#path, false, action, signal);
   }
 
-  async #read(db: Surreal, id: string): Promise<Memory | undefined> {
+  async #read(db: SurrealQueryable, id: string): Promise<Memory | undefined> {
     const [rows] = await db.query<[StoredMemory[]]>(`SELECT ${projection} FROM $id WHERE ${visible}`, this.#bind({ id: record(id) }));
     return rows[0] && memory(rows[0]);
   }

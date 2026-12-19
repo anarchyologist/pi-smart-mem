@@ -4,7 +4,7 @@ import { join, relative, sep } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { type FileEntry, parseSessionEntries } from "@earendil-works/pi-coding-agent";
 import { RecordId, type Surreal } from "surrealdb";
-import { withDatabase } from "./database.ts";
+import { withDatabase, type DatabaseTarget } from "./database.ts";
 import type { Scope } from "./memory-store.ts";
 
 export function contentText(content: unknown): string {
@@ -40,9 +40,9 @@ export function transcriptParts(entries: FileEntry[]): TranscriptPart[] {
 }
 
 export class Archive {
-  readonly #path: string;
+  readonly #path: DatabaseTarget;
   readonly #project?: string;
-  constructor(path: string, project?: string) { this.#path = path; this.#project = project; }
+  constructor(path: DatabaseTarget, project?: string) { this.#path = path; this.#project = project; }
 
   async pin(scope: Scope, text: string) {
     const project = this.#scope(scope);
@@ -128,8 +128,11 @@ export class Archive {
   async #index(db: Surreal, path: string, entries: FileEntry[]) {
     const header = entries.find((entry) => entry.type === "session");
     if (!header) throw new Error(`Not a Pi transcript: ${path}`);
-    const source = hash(path);
-    const parts = transcriptParts(entries).map((row) => ({ ...row, key: new RecordId("smart_transcript", hash(`${source}:${row.entry}`)), source, path, session: header.id, cwd: header.cwd }));
+    const installation = typeof this.#path === "string" ? undefined : { installationId: this.#path.installationId };
+    const source = hash(installation ? `${installation.installationId}:${path}` : path);
+    const parts = transcriptParts(entries).map((row) => ({
+      ...row, ...installation, key: new RecordId("smart_transcript", hash(`${source}:${row.entry}`)), source, path, session: header.id, cwd: header.cwd,
+    }));
     await db.query(`BEGIN TRANSACTION;
       FOR $row IN $parts { LET $id = $row.key; UPSERT $id CONTENT $row; };
       COMMIT TRANSACTION;`, { parts });
@@ -137,11 +140,12 @@ export class Archive {
   }
 
   async searchTranscripts(query: string, { exclude, project, role }: TranscriptSearch = {}) {
+    const installationId = typeof this.#path === "string" ? undefined : this.#path.installationId;
     return withDatabase(this.#path, false, async (db) => {
       const [rows] = await db.query<[(TranscriptPart & { session: string; cwd: string; path: string })[]]>(`
         SELECT id, text, session, cwd, entry, role, timestamp, path, search::score(1) AS score FROM smart_transcript
-          WHERE ($exclude = NONE OR path != $exclude) AND ($project = NONE OR cwd = $project)
-            AND ($role = NONE OR role = $role) AND text @1@ $query ORDER BY score DESC LIMIT 12`, { query, exclude, project, role });
+          WHERE ${installationId ? "installationId = $installationId AND " : ""}($exclude = NONE OR path != $exclude) AND ($project = NONE OR cwd = $project)
+            AND ($role = NONE OR role = $role) AND text @1@ $query ORDER BY score DESC LIMIT 12`, { query, exclude, project, role, installationId });
       return rows.map(({ text, ...row }) => {
         const hit = text.toLowerCase().indexOf(query.toLowerCase());
         const start = Math.max(0, hit - 600);
@@ -151,7 +155,10 @@ export class Archive {
   }
 
   async prune() {
-    await withDatabase(this.#path, false, async (db) => { await db.query("DELETE smart_transcript"); });
+    await withDatabase(this.#path, false, async (db) => {
+      if (typeof this.#path === "string") await db.query("DELETE smart_transcript");
+      else await db.query("DELETE smart_transcript WHERE installationId = $installationId", { installationId: this.#path.installationId });
+    });
   }
 
   async backfill(root: string, progress: (message: string) => void) {
