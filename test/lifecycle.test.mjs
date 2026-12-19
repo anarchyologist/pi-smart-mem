@@ -282,6 +282,29 @@ test("a held database lock does not block startup, chat, or panel refresh callba
   assert.deepEqual(errors, []);
 });
 
+test("aborting a blocked memory read lets Pi accept another prompt before the database unlocks", { timeout: 10000 }, async (t) => {
+  const { session, directory, faux, note, errors } = await fixture(t);
+  let started = false;
+  const unsubscribe = session.subscribe((event) => {
+    if (event.type === "tool_execution_start" && event.toolName === "psm_memory_read") started = true;
+  });
+  t.after(unsubscribe);
+  faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("psm_memory_read", { id: note.id })),
+    fauxAssistantMessage("Chat continued"),
+  ]);
+  await withFileLock(join(directory, "db.lock"), async () => {
+    const prompt = session.prompt("Read the fixture");
+    await waitFor(() => started, "blocked memory read");
+    const abort = session.abort();
+    await waitFor(() => session.isIdle, "Pi to stop waiting for the read");
+    await Promise.all([prompt, abort]);
+    await session.prompt("Continue without the read");
+    assert.equal(faux.state.callCount, 2);
+  });
+  assert.deepEqual(errors, []);
+});
+
 test("startup displays and logs database upgrades, and blocks unsupported schemas", async (t) => {
   let render;
   const frames = [];

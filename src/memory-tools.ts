@@ -119,8 +119,15 @@ export function registerTools(pi: ExtensionAPI, tools: Operation[], defaultActiv
       return new Text(`${summary}\n${output}`, 0, 0);
     },
     async execute(_id, args, signal) {
-      const { value, saved } = await tool.call(args, signal);
-      return { content: [{ type: "text", text: resultText(value, saved) }], details: { saved } };
+      let onAbort!: () => void;
+      const abort = new Promise<never>((_, reject) => {
+        onAbort = () => reject(signal?.reason);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      try {
+        const { value, saved } = await Promise.race([tool.call(args, signal), abort]);
+        return { content: [{ type: "text", text: resultText(value, saved) }], details: { saved } };
+      } finally { signal?.removeEventListener("abort", onAbort); }
     },
   });
 }
