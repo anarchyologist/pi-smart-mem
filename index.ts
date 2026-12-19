@@ -88,7 +88,9 @@ export default function smartMemory(pi: ExtensionAPI): void {
   let activeContext: ExtensionContext | undefined;
   let databaseAccess: DatabaseAccessMode = "Disabled";
   let debugDatabaseQueries = false;
-  let pending: (UserTrigger & { timestamp: number })[] = [];
+  type ReviewRequest = UserTrigger & { timestamp: number; order: number };
+  let pending: ReviewRequest[] = [];
+  let requestOrder = 0;
   let turns = 0;
   let calls = 0;
   let initial = false;
@@ -454,7 +456,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
     return { customType: injectedType, content: `${prompt(settings, "injected")}\n\n${kept.join("\n\n")}`, display: false };
   }
 
-  function queueReview(ctx: ExtensionContext, settings: Settings, trigger: Trigger, messages: Message[], request?: UserTrigger & { timestamp: number }) {
+  function queueReview(ctx: ExtensionContext, settings: Settings, trigger: Trigger, messages: Message[], request?: ReviewRequest) {
     const title = `Memory review · ${trigger}`;
     const systemPrompt = ctx.getSystemPrompt();
     const modelContext: ModelContext = { model: ctx.model, modelRegistry: ctx.modelRegistry, thinkingLevel: pi.getThinkingLevel(), getSystemPrompt: () => systemPrompt };
@@ -710,11 +712,12 @@ export default function smartMemory(pi: ExtensionAPI): void {
   pi.registerShortcut(memoryPanelShortcut, { description: "Toggle Memory panel details", handler: (ctx) => { if (hasPanel(ctx)) panel.toggle(); } });
 
   pi.on("message_end", async ({ message }, ctx) => {
-    if (!activePreset || message.role !== "user") return;
+    if (message.role !== "user" || (!activePreset && !connecting && !remoteFailure)) return;
+    const order = requestOrder++;
     const text = contentText(message.content);
     try {
       const kind = detectTrigger(text, await file.read());
-      if (kind) pending.push({ kind, text, timestamp: message.timestamp });
+      if (kind) pending.push({ kind, text, timestamp: message.timestamp, order });
     } catch (error) { reportError(ctx, error); }
   });
 
@@ -775,7 +778,8 @@ export default function smartMemory(pi: ExtensionAPI): void {
         const users = branch.flatMap((entry) => entry.type === "message" && entry.message.role === "user" ? [entry.message.timestamp] : []);
         const active = ctx.sessionManager.buildSessionProjection().messages;
         const messages = withActiveContext(convertToLlm(active));
-        for (const request of pending.splice(0)) {
+        // A queued job may have returned an older request after a newer correction.
+        for (const request of pending.splice(0).sort((a, b) => a.order - b.order)) {
           if (users.includes(request.timestamp)) queueReview(ctx, settings, request.kind, messages, request);
         }
         if (due && users.length >= 3 && active.filter((m) => "content" in m && (contentText(m.content).trim() || (Array.isArray(m.content) && m.content.some(({ type }) => type === "image" || type === "toolCall")))).length >= 4) {
