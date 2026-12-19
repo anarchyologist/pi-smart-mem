@@ -11,7 +11,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ConnectionUnavailableError, Surreal } from "surrealdb";
 import { Archive } from "../src/archive.ts";
 import { queryDatabase } from "../src/database-access.ts";
-import { withDatabase, withMutation } from "../src/database.ts";
+import { SharedDatabaseError, withDatabase, withMutation } from "../src/database.ts";
 import { retryDecision } from "../src/maintenance-batch.ts";
 import { MemoryStore } from "../src/memory-store.ts";
 import { configureDatabase, openDatabase } from "../src/shared-database.ts";
@@ -129,5 +129,5 @@ test("shared clients use transactions and keep raw queries under the selected pe
   await queryDatabase(second, "Read-write", "CREATE smart_pin SET text = 'shared'");
   assert.deepEqual(await new Archive(first).pins(), ["shared"]);
   await first.db.close();
-  await assert.rejects(a.read(note.id), ConnectionUnavailableError);
+  await assert.rejects(a.read(note.id), error => error instanceof SharedDatabaseError && error.cause instanceof ConnectionUnavailableError);
 });

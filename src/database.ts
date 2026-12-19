@@ -58,9 +58,10 @@ export async function withDatabase<T>(
 ): Promise<T> {
   if (typeof path !== "string") {
     signal?.throwIfAborted();
-    if (!path.db.isConnected) throw new ConnectionUnavailableError();
-    try { return await action(path.db); }
-    catch (error) {
+    try {
+      if (!path.db.isConnected) throw new ConnectionUnavailableError();
+      return await action(path.db);
+    } catch (error) {
       if (error instanceof SurrealError) throw new SharedDatabaseError(error.message, { cause: error });
       throw error;
     }
