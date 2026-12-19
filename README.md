@@ -245,7 +245,7 @@ By default Smart Mem uses an embedded database. To share memories across machine
 
 3. In `/psm-settings` → **Shared database**, enter the WebSocket URL, namespace username and password. If you want to transfer existing data, follow the instructions below **before reloading**. Run `/reload`, then `/psm-setup` on one machine to initialize or verify the `memory` database. On each other machine, select the same model in `/psm-setup` to download or verify it locally.
 
-Close other clients before upgrades, model changes or a forced Hermes import. These affect every installation. Failed operations, including transaction conflicts, aren't replayed. The SDK reconnects automatically; if initialization failed, run `/reload` once the server is available. To switch back, choose **Use the local database** and reload.
+Close other clients before upgrades, model changes or a forced Hermes import. These affect every installation. Failed operations, including transaction conflicts, aren't replayed. If the server is unreachable at startup, Smart Mem warns you once while the SDK keeps trying in the background. If initialization fails, fix the error and run `/reload`. To switch back, choose **Use the local database** and reload.
 
 ### Transfer an existing store
 

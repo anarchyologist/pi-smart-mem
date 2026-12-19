@@ -1,4 +1,5 @@
 import { Type } from "typebox";
+import { SharedDatabaseError } from "./database.ts";
 import type { Memory, MemoryStore, Scope } from "./memory-store.ts";
 import { memoryKind, operation, toolNames, type Operation } from "./memory-tools.ts";
 import type { MaintenanceResult } from "./maintenance.ts";
@@ -48,6 +49,7 @@ export async function retryDecision(options: BatchOptions, scope: Scope, ids: st
     catch (error) {
       signal?.throwIfAborted();
       onFailure(scope, ids, attempt, String(error));
+      if (error instanceof SharedDatabaseError) throw error;
     }
   }
   return { changes: 0, skipped: ids.length };

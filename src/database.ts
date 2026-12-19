@@ -2,7 +2,7 @@ import { mkdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { NodeEngine } from "@surrealdb/node";
-import { ConnectionUnavailableError, Surreal, type ConnectionState, type SurrealQueryable } from "surrealdb";
+import { ConnectionUnavailableError, Surreal, SurrealError, type ConnectionState, type SurrealQueryable } from "surrealdb";
 import { withFileLock } from "./file-lock.ts";
 
 export const DEFAULT_DATABASE_PATH = join(homedir(), ".pi", "agent", "pi-smart-mem", "db");
@@ -24,6 +24,9 @@ function embeddedClient(directory: string, options?: EngineOptions): Surreal {
 }
 
 export type DatabaseTarget = string | { db: Surreal; installationId: string };
+
+// Maintenance can retry model decisions, but must not replay failed server operations.
+export class SharedDatabaseError extends Error {}
 
 type WriteBatch = (sql: string, bindings: Record<string, unknown>) => Promise<unknown>;
 
@@ -56,7 +59,11 @@ export async function withDatabase<T>(
   if (typeof path !== "string") {
     signal?.throwIfAborted();
     if (!path.db.isConnected) throw new ConnectionUnavailableError();
-    return action(path.db);
+    try { return await action(path.db); }
+    catch (error) {
+      if (error instanceof SurrealError) throw new SharedDatabaseError(error.message, { cause: error });
+      throw error;
+    }
   }
   const directory = resolve(path);
   if (initialize) await mkdir(dirname(directory), { recursive: true, mode: 0o700 });

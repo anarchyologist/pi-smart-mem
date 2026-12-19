@@ -12,6 +12,7 @@ import { ConnectionUnavailableError, Surreal } from "surrealdb";
 import { Archive } from "../src/archive.ts";
 import { queryDatabase } from "../src/database-access.ts";
 import { withDatabase, withMutation } from "../src/database.ts";
+import { retryDecision } from "../src/maintenance-batch.ts";
 import { MemoryStore } from "../src/memory-store.ts";
 import { configureDatabase, openDatabase } from "../src/shared-database.ts";
 
@@ -36,7 +37,8 @@ test("saving a server needs no connection; switching back keeps the installation
   await writeFile(join(dir, "settings.json"), JSON.stringify({ device: "invalid" }));
   assert.equal(await open(), join(dir, "db"));
   await assert.rejects(configure(dir, "https://example.invalid"), /server URL/);
-  const url = "wss://example.invalid/rpc?region=one";
+  await assert.rejects(configure(dir, "wss://example.invalid/rpc#"), /fragment/);
+  const url = "wss://example.invalid/rpc?region=one%23two";
   await configure(dir, url, "test", "fixture");
   const { installationId, server } = await config();
   assert.equal(server.url, url);
@@ -113,12 +115,14 @@ test("shared clients use transactions and keep raw queries under the selected pe
   assert.equal(await a.reinforce(note.id, "same"), false);
   assert.equal((await a.read(note.id)).weight, 1);
   let calls = 0;
-  await assert.rejects(withMutation(first, async (tx, write) => {
+  const decide = () => withMutation(first, async (tx, write) => {
     calls++;
     await tx.query("SELECT * FROM memory");
     await b.replace(note.id, "corrected", vector);
     await write("UPDATE memory SET text = 'outdated';", {});
-  }), /conflict|transaction/i);
+  });
+  const maintenance = { progress() {}, onFailure() {} };
+  await assert.rejects(retryDecision(maintenance, "global", [note.id], "Linking", decide), /conflict|transaction/i);
   assert.equal(calls, 1);
   assert.deepEqual(await queryDatabase(first, "Read-only", "SELECT VALUE text FROM memory"), [["corrected"]]);
   await assert.rejects(queryDatabase(first, "Read-only", "DELETE memory"), /read-only/);

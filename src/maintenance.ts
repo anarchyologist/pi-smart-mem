@@ -1,5 +1,6 @@
 import { traceDecision, type MaintenanceDiagnostics } from "./maintenance-trace.ts";
 import { Type } from "typebox";
+import { SharedDatabaseError } from "./database.ts";
 import type { Embedding, Memory, MemoryStore, Scope } from "./memory-store.ts";
 import { operation, toolNames } from "./memory-tools.ts";
 import { runModel, type ModelContext } from "./review.ts";
@@ -81,6 +82,7 @@ export async function consolidateMemories(options: Options): Promise<Maintenance
         } catch (error) {
           signal?.throwIfAborted();
           onFailure?.({ scope, noteId: note.id, attempt, reason: String(error) });
+          if (error instanceof SharedDatabaseError) throw error;
           if (attempt === 1) {
             retryDecision = error instanceof MissingDecision;
             progress(`${status} · retrying`);

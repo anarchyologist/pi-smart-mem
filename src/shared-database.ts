@@ -14,7 +14,7 @@ const configFile = "shared-database.json";
 
 function endpoint(value: string) {
   const url = URL.parse(value);
-  if (!url || !["ws:", "wss:"].includes(url.protocol) || url.username || url.password || url.hash) {
+  if (!url || !["ws:", "wss:"].includes(url.protocol) || url.username || url.password || url.href.includes("#")) {
     throw new Error("Use a ws:// or wss:// server URL without login details or a fragment");
   }
   return url;
@@ -71,12 +71,16 @@ export async function configureDatabase(ctx: ExtensionContext, directory: string
   ctx.ui.notify("Run /reload to switch databases. Existing data stays where it is.", "info");
 }
 
-export async function openDatabase(directory: string, signal: AbortSignal): Promise<DatabaseTarget> {
+export async function openDatabase(directory: string, signal: AbortSignal, onRetry?: () => void): Promise<DatabaseTarget> {
   const config = await readConfig(directory);
   signal.throwIfAborted();
   if (!config?.server) return join(directory, "db");
   const { url, username, password } = config.server;
   const db = new Surreal();
+  const unsubscribe = db.subscribe("reconnecting", () => {
+    unsubscribe();
+    if (!signal.aborted) onRetry?.();
+  });
   const close = () => void db.close().catch(() => {});
   signal.addEventListener("abort", close, { once: true });
   try {
@@ -86,5 +90,8 @@ export async function openDatabase(directory: string, signal: AbortSignal): Prom
   } catch {
     await db.close();
     throw new Error("Cannot open the shared database. Check the server and login in /psm-settings.");
-  } finally { signal.removeEventListener("abort", close); }
+  } finally {
+    unsubscribe();
+    signal.removeEventListener("abort", close);
+  }
 }

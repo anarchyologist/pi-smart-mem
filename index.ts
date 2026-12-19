@@ -226,6 +226,7 @@ export default function smartMemory(pi: ExtensionAPI): void {
   async function bindProject(ctx: ExtensionContext, signal?: AbortSignal) {
     const resolved = await resolveProject(ctx.cwd, dbPath, signal).catch((error) => {
       signal?.throwIfAborted();
+      if (typeof dbPath !== "string") throw new Error(`Cannot open the shared project. Resolve the error and run /reload. ${error}`, { cause: error });
       reportError(ctx, error);
       return undefined;
     });
@@ -462,7 +463,9 @@ export default function smartMemory(pi: ExtensionAPI): void {
   });
 
   async function initialize(ctx: ExtensionContext) {
-    dbPath = await openDatabase(directory, jobs.signal);
+    dbPath = await openDatabase(directory, jobs.signal, () => {
+      notify(ctx, "Smart Mem is retrying the shared database connection. Check the server URL in /psm-settings.", "warning");
+    });
     store = new MemoryStore(undefined, dbPath);
     const model = await openActivePreset(ctx, jobs.signal, "startup");
     if (model) await bindProject(ctx, jobs.signal);
