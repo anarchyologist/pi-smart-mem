@@ -842,6 +842,20 @@ test("foreground receives skill guidance and can choose project or global scope"
   assert.deepEqual(errors, []);
 });
 
+test("memory guidance keeps the start of the request unchanged when tools change", async (t) => {
+  const { session, faux, errors } = await fixture(t);
+  const requests = [];
+  const chat = ({ messages }) => { requests.push(structuredClone(messages)); return fauxAssistantMessage("Chat response"); };
+  faux.setResponses([chat, chat]);
+  await session.prompt("First request");
+  session.setActiveToolsByName(session.getActiveToolNames().filter((name) => name !== "psm_memory_related"));
+  await session.prompt("Second request");
+  assert.deepEqual(requests[1].slice(0, requests[0].length), requests[0]);
+  for (const messages of requests) assert.match(getCurrentSystemPrompt(messages), /Recall prompt fixture[\s\S]*Standing pin fixture/);
+  assert.ok(!getCurrentTools(requests[1]).some(({ name }) => name === "psm_memory_related"));
+  assert.deepEqual(errors, []);
+});
+
 test("interactive maintenance reports progress and results while normal chat remains usable", { timeout: 10_000 }, async (t) => {
   const frames = [];
   const finished = Promise.withResolvers();

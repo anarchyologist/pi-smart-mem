@@ -487,7 +487,10 @@ export default function smartMemory(pi: ExtensionAPI): void {
     if (active.has(toolNames.sessionSearch)) guidance.push(prompt(settings, "sessionSearch"));
     if (main && active.has(toolNames.skillSave)) guidance.push(prompt(settings, "skillWrite"));
     if (pins.length) guidance.push(...pins);
-    if (guidance.length) return { systemPrompt: [event.systemPrompt, ...guidance].join("\n\n") };
+    if (!guidance.length) return;
+    // Replacing the prompt makes Pi rebuild the start of the request when tools change, which misses the provider cache.
+    if (event.systemPromptOptions.forceSystemPrompt === undefined) event.systemPromptOptions.sections.memory_guidance = guidance.join("\n\n");
+    else return { systemPrompt: [event.systemPrompt, ...guidance].join("\n\n") };
   });
 
   pi.on("context_with_system", (event, ctx) => {
