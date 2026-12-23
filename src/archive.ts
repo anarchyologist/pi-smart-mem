@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { readFile, readdir } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { type FileEntry, parseSessionEntries } from "@earendil-works/pi-coding-agent";
-import { RecordId } from "surrealdb";
+import { RecordId, type Surreal } from "surrealdb";
 import { withDatabase } from "./database.ts";
 import type { Scope } from "./memory-store.ts";
 
@@ -121,15 +122,17 @@ export class Archive {
   }
 
   async index(path: string, entries: FileEntry[], signal?: AbortSignal) {
+    return withDatabase(this.#path, false, (db) => this.#index(db, path, entries), signal);
+  }
+
+  async #index(db: Surreal, path: string, entries: FileEntry[]) {
     const header = entries.find((entry) => entry.type === "session");
     if (!header) throw new Error(`Not a Pi transcript: ${path}`);
     const source = hash(path);
     const parts = transcriptParts(entries).map((row) => ({ ...row, key: new RecordId("smart_transcript", hash(`${source}:${row.entry}`)), source, path, session: header.id, cwd: header.cwd }));
-    await withDatabase(this.#path, false, async (db) => {
-      await db.query(`BEGIN TRANSACTION;
-        FOR $row IN $parts { LET $id = $row.key; UPSERT $id CONTENT $row; };
-        COMMIT TRANSACTION;`, { parts });
-    }, signal);
+    await db.query(`BEGIN TRANSACTION;
+      FOR $row IN $parts { LET $id = $row.key; UPSERT $id CONTENT $row; };
+      COMMIT TRANSACTION;`, { parts });
     return parts.length;
   }
 
@@ -157,9 +160,19 @@ export class Archive {
     const paths = files.filter((file) => file.isFile() && file.name.endsWith(".jsonl")
       && !relative(root, file.parentPath).split(sep).includes("subagent-artifacts"))
       .map((file) => join(file.parentPath, file.name));
-    for (const [i, path] of paths.entries()) {
-      progress(`Indexing Pi session ${i + 1}/${paths.length}`);
-      await this.index(path, parseSessionEntries(await readFile(path, "utf8")));
+    // Opening the database costs more than indexing a typical session, so index
+    // several per open, but release the lock regularly for other Pi sessions.
+    for (let i = 0; i < paths.length;) {
+      await withDatabase(this.#path, false, async (db) => {
+        const deadline = performance.now() + 500;
+        do {
+          const path = paths[i++]!;
+          progress(`Indexing Pi session ${i}/${paths.length}`);
+          await this.#index(db, path, parseSessionEntries(await readFile(path, "utf8")));
+        } while (i < paths.length && performance.now() < deadline);
+      });
+      // macOS and Windows poll for the lock every 25 ms; leave them a gap.
+      if (i < paths.length) await delay(50);
     }
     return paths.length;
   }
