@@ -96,6 +96,21 @@ test("backfill skips subagent artifacts, is idempotent, and leaves originals unt
   assert.equal(await readFile(artifactPath, "utf8"), artifact);
 });
 
+test("backfill indexes every session across a history", async (t) => {
+  const { root, a } = await fixture(t);
+  const directory = join(root, "sessions");
+  await mkdir(directory);
+  const names = ["apricot", "blueberry", "cranberry"];
+  for (const name of names) await writeFile(join(directory, `${name}.jsonl`), [
+    { type: "session", id: name, version: 3, cwd: root },
+    { type: "message", id: "1", timestamp: "2026-01-01T00:00:00Z", message: { role: "user", content: `${name} detail` } },
+  ].map((entry) => JSON.stringify(entry)).join("\n"));
+  const messages = [];
+  assert.equal(await a.backfill(directory, (message) => messages.push(message)), 3);
+  assert.deepEqual(messages, [1, 2, 3].map((n) => `Indexing Pi session ${n}/3`));
+  for (const name of names) assert.deepEqual((await a.searchTranscripts(name)).map(({ session }) => session), [name]);
+});
+
 test("backfill reports a session file missing its Pi header", async (t) => {
   const { root, a } = await fixture(t);
   const directory = join(root, "sessions");
