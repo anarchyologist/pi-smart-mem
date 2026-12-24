@@ -87,9 +87,9 @@ export async function openDatabase(directory: string, signal: AbortSignal, onRet
     await db.connect(url, { authentication: () => ({ namespace: databaseNamespace, username, password }) });
     await db.use({ namespace: databaseNamespace, database: databaseName });
     return { db, installationId: config.installationId };
-  } catch {
+  } catch (error) {
     await db.close();
-    throw new Error("Cannot open the shared database. Check the server and login in /psm-settings.");
+    throw error;
   } finally {
     unsubscribe();
     signal.removeEventListener("abort", close);

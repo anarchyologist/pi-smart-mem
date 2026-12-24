@@ -91,6 +91,7 @@ export async function runModel(ctx: ModelContext, messages: Message[], task: str
       let result: unknown;
       let saved: boolean | undefined;
       let isError = false;
+      let failure: SharedDatabaseError | undefined;
       try {
         const args = validateToolCall(definitions, call);
         const tool = tools.find(({ name }) => name === call.name);
@@ -98,12 +99,13 @@ export async function runModel(ctx: ModelContext, messages: Message[], task: str
         ({ value: result, saved } = await tool.call(args, signal));
         if (saved) report.saved++;
       } catch (error) {
-        if (error instanceof SharedDatabaseError) throw error;
+        if (error instanceof SharedDatabaseError) failure = error;
         result = String(error);
         isError = true;
       }
       const entry = { name: call.name, arguments: call.arguments, result: saved === undefined ? result : { saved, result }, isError };
       report.calls.push(entry);
+      if (failure) throw failure;
       context.push({ role: "toolResult", toolCallId: call.id, toolName: call.name, content: [{ type: "text", text: resultText(result, saved) }], isError, timestamp: Date.now() });
       if (options.done?.(entry)) return report;
     }

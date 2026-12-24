@@ -226,7 +226,6 @@ export default function smartMemory(pi: ExtensionAPI): void {
   async function bindProject(ctx: ExtensionContext, signal?: AbortSignal) {
     const resolved = await resolveProject(ctx.cwd, dbPath, signal).catch((error) => {
       signal?.throwIfAborted();
-      if (typeof dbPath !== "string") throw new Error(`Cannot open the shared project. Resolve the error and run /reload. ${error}`, { cause: error });
       reportError(ctx, error);
       return undefined;
     });

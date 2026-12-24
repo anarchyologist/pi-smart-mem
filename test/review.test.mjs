@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { detectTrigger, injectionText, runModel } from "../src/review.ts";
+import { SharedDatabaseError } from "../src/database.ts";
+import { detectTrigger, injectionText, newReport, runModel } from "../src/review.ts";
 
 const defaults = { include: [], exclude: [] };
 
@@ -70,4 +71,19 @@ test("model runs end with a user turn when the transcript ends with an assistant
   await run([user]);
   assert.deepEqual(roles(), ["system", "user"]);
   assert.deepEqual(sent.at(-1)[1], user);
+});
+
+test("a shared database failure ends the model run but keeps its tool call in the report", async () => {
+  let requests = 0;
+  const ctx = { model: { id: "fixture", reasoning: false }, thinkingLevel: "off", getSystemPrompt: () => "Base prompt", modelRegistry: {
+    streamSimple() {
+      requests++;
+      return { result: async () => fauxAssistantMessage(fauxToolCall("lookup", {}), { stopReason: "toolUse" }) };
+    },
+  } };
+  const lookup = { name: "lookup", description: "Fixture", parameters: { type: "object", properties: {} }, call: async () => { throw new SharedDatabaseError("offline"); } };
+  const report = newReport();
+  await assert.rejects(runModel(ctx, [{ role: "user", content: "Question", timestamp: 1 }], "Task", [lookup], { settings: defaults, report }), SharedDatabaseError);
+  assert.equal(requests, 1);
+  assert.deepEqual(report.calls, [{ name: "lookup", arguments: {}, result: "Error: offline", isError: true }]);
 });
